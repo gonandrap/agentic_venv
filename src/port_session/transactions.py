@@ -40,9 +40,21 @@ if TYPE_CHECKING:
     from port_session.adapters.base import VendorAdapter
 
 
+_ALL_PORT_FENCES_RE = re.compile(
+    r"<!-- BEGIN PORT-SESSION:([A-Za-z0-9_-]+)(?: [^>]*)? -->\r?\n[\s\S]*?<!-- END PORT-SESSION:\1 -->"
+)
+
+
 def _safe_filename(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
     return cleaned or "file"
+
+
+def _backup_was_only_port_fences(bak_bytes: bytes | None) -> bool:
+    if not bak_bytes or not bak_bytes.strip():
+        return False
+    bak_txt = bak_bytes.decode("utf-8", errors="replace")
+    return not _ALL_PORT_FENCES_RE.sub("", bak_txt).strip()
 
 
 def _atomic_write_with_mode(path: Path, data: bytes | str, mode: int) -> str:
@@ -440,6 +452,7 @@ class TransactionManager:
         journal: RollbackJournalV2,
         archive_dir: Path,
         restore_snapshot: bool,
+        force: bool = False,
     ) -> None:
         p = Path(rec.abs_path)
         bak_bytes: bytes | None = None
@@ -456,8 +469,21 @@ class TransactionManager:
         cur_bytes = p.read_bytes()
         cur_sha = hashlib.sha256(cur_bytes).hexdigest()
 
+        if rec.action == "created":
+            if not force and not restore_snapshot and cur_sha != rec.post_sha256:
+                raise PortSessionError(
+                    "ERR_ROLLBACK_MODIFIED_BY_USER",
+                    f"Created file '{rec.abs_path}' was modified after port; pass --force to overwrite/delete.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            if rec.existed_before and bak_bytes is not None:
+                _atomic_write_with_mode(p, bak_bytes, rec.pre_mode or 0o600)
+            else:
+                p.unlink()
+            return
+
         # Fast exact reversal when --restore-snapshot is requested OR zero concurrent edits occurred since this record
-        if restore_snapshot or rec.action == "created" or cur_sha == rec.post_sha256:
+        if restore_snapshot or cur_sha == rec.post_sha256:
             if rec.existed_before and bak_bytes is not None:
                 _atomic_write_with_mode(p, bak_bytes, rec.pre_mode or 0o600)
             else:
@@ -474,7 +500,15 @@ class TransactionManager:
                     p.unlink()
             else:
                 stripped = strip_markdown_fence(cur_text, fid)
-                if not stripped.strip() and not rec.existed_before:
+                should_unlink_empty = (
+                    not stripped.strip()
+                    and (
+                        not rec.existed_before
+                        or _backup_was_only_port_fences(bak_bytes)
+                        or (p.name == "AGENTS.override.md" and bool(bak_bytes and bak_bytes.strip()))
+                    )
+                )
+                if should_unlink_empty:
                     p.unlink()
                 else:
                     _atomic_write_with_mode(p, stripped, rec.pre_mode or 0o644)
@@ -541,101 +575,101 @@ class TransactionManager:
         if journal.lifecycle_state == "ROLLED_BACK" and not force:
             return journal, []
 
-        # 1. Read-only preflight check for user-modified created files (zero destructive changes on Exit 2)
-        if not force and not restore_snapshot:
-            for rec in journal.mutations:
-                if rec.action == "created":
-                    p = Path(rec.abs_path)
-                    if p.is_file():
-                        cur_sha = hashlib.sha256(p.read_bytes()).hexdigest()
-                        if cur_sha != rec.post_sha256:
-                            raise PortSessionError(
-                                "ERR_ROLLBACK_MODIFIED_BY_USER",
-                                f"Created file '{rec.abs_path}' was modified after port; pass --force to overwrite/delete.",
-                                ExitCode.PREFLIGHT_BLOCKED,
-                            )
-
-        # Capture pre-rollback memory snapshot of mutated targets so if `teardown_worktree_on_rollback`
-        # blocks with ERR_ROLLBACK_WORKTREE_DIRTY (Exit 2), disk state is restored with zero destructive changes.
+        # 1. Capture pre-rollback memory snapshot of mutated targets so if user-edit check
+        # (`ERR_ROLLBACK_MODIFIED_BY_USER`) or worktree dirty check (`ERR_ROLLBACK_WORKTREE_DIRTY`)
+        # blocks with Exit 2, disk state is restored with zero destructive changes.
         mem_snapshot: list[tuple[Path, bytes | None, int | None]] = []
         seen_paths: set[str] = set()
         for rec in journal.mutations:
             if rec.abs_path not in seen_paths:
                 seen_paths.add(rec.abs_path)
                 mp = Path(rec.abs_path)
-                if mp.is_file():
-                    mem_snapshot.append((mp, mp.read_bytes(), stat.S_IMODE(mp.lstat().st_mode)))
-                else:
+                try:
+                    if mp.is_file():
+                        mem_snapshot.append((mp, mp.read_bytes(), stat.S_IMODE(mp.lstat().st_mode)))
+                    else:
+                        mem_snapshot.append((mp, None, None))
+                except OSError:
                     mem_snapshot.append((mp, None, None))
 
-        # 2. Revert file mutations in reverse order
-        for rec in reversed(journal.mutations):
-            cls._revert_single_mutation(rec, journal, archive_dir, restore_snapshot)
-
-        # 3. Verify & remove `new` worktree (restoring mem_snapshot if dirty check aborts!)
+        # 2. Revert file mutations in reverse order & verify/remove `new` worktree atomically
         try:
+            for rec in reversed(journal.mutations):
+                cls._revert_single_mutation(rec, journal, archive_dir, restore_snapshot, force=force)
             teardown_worktree_on_rollback(journal, force=force)
         except PortSessionError:
             for mp, raw_b, raw_m in mem_snapshot:
-                if raw_b is not None:
-                    mp.parent.mkdir(parents=True, exist_ok=True)
-                    _atomic_write_with_mode(mp, raw_b, raw_m or 0o600)
-                elif mp.exists() or os.path.islink(mp):
-                    mp.unlink()
+                try:
+                    if raw_b is not None:
+                        mp.parent.mkdir(parents=True, exist_ok=True)
+                        _atomic_write_with_mode(mp, raw_b, raw_m or 0o600)
+                    elif os.path.lexists(mp):
+                        mp.unlink()
+                except OSError:
+                    pass
             raise
 
-        # 4. Clean residual ephemeral Antigravity `pu-<hex>` plugins & Codex `ps-<hex>.config.toml`
+        # 3. Clean residual ephemeral Antigravity `pu-<hex>` plugins & Codex `ps-<hex>.config.toml` (if accessible)
         pu_candidates: set[str] = {pid for pid in journal.agy_plugin_ids if pid.startswith("pu-")}
         if journal.port_id.startswith("ps-"):
             pu_candidates.add(f"pu-{journal.port_id[3:]}")
 
-        agy_cfg_root = Path.home() / ".gemini" / "config"
-        for pu_id in pu_candidates:
-            pu_dir = agy_cfg_root / "plugins" / pu_id
-            if os.path.lexists(pu_dir):
-                shutil.rmtree(pu_dir, ignore_errors=True)
-
-        agy_cfg_json = agy_cfg_root / "config.json"
-        if pu_candidates and agy_cfg_json.is_file():
-            try:
-                cfg_data = json.loads(agy_cfg_json.read_text(encoding="utf-8"))
-                if isinstance(cfg_data, dict):
-                    cfg_changed = False
-                    for pu_id in pu_candidates:
-                        if pu_id in cfg_data:
-                            del cfg_data[pu_id]
-                            cfg_changed = True
-                        plugins_map = cfg_data.get("plugins")
-                        if isinstance(plugins_map, dict) and pu_id in plugins_map:
-                            del plugins_map[pu_id]
-                            cfg_changed = True
-                    if cfg_changed:
-                        atomic_write_0600(agy_cfg_json, json.dumps(cfg_data, indent=2) + "\n")
-            except (OSError, json.JSONDecodeError):
-                pass
-
-        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-        codex_profile = codex_home / f"{journal.port_id}.config.toml"
-        if codex_profile.is_file():
-            try:
-                codex_profile.unlink()
-            except OSError:
-                pass
-
-        # 5. Clean `# BEGIN/END PORT-SESSION-EXCLUDE:<port-id>` in info/exclude
-        if journal.git_exclude_path:
-            git_exclude_remove(journal.git_exclude_path, journal.port_id)
-
-        # 6. Prune empty directories created by port-session in reverse depth order
-        for dir_str in sorted(set(journal.created_dirs), key=lambda d: (len(Path(d).parts), d), reverse=True):
-            dp = Path(dir_str)
-            if dp.is_dir() and not os.path.islink(dp):
+        try:
+            agy_cfg_root = Path.home() / ".gemini" / "config"
+            for pu_id in pu_candidates:
                 try:
-                    dp.rmdir()
+                    pu_dir = agy_cfg_root / "plugins" / pu_id
+                    if os.path.lexists(pu_dir):
+                        shutil.rmtree(pu_dir, ignore_errors=True)
                 except OSError:
                     pass
 
-        # 7. Invoke target adapter cleanup & source adapter restoration
+            agy_cfg_json = agy_cfg_root / "config.json"
+            if pu_candidates and agy_cfg_json.is_file():
+                try:
+                    cfg_data = json.loads(agy_cfg_json.read_text(encoding="utf-8"))
+                    if isinstance(cfg_data, dict):
+                        cfg_changed = False
+                        for pu_id in pu_candidates:
+                            if pu_id in cfg_data:
+                                del cfg_data[pu_id]
+                                cfg_changed = True
+                            plugins_map = cfg_data.get("plugins")
+                            if isinstance(plugins_map, dict) and pu_id in plugins_map:
+                                del plugins_map[pu_id]
+                                cfg_changed = True
+                        if cfg_changed:
+                            atomic_write_0600(agy_cfg_json, json.dumps(cfg_data, indent=2) + "\n")
+                except (OSError, json.JSONDecodeError):
+                    pass
+        except OSError:
+            pass
+
+        try:
+            codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+            codex_profile = codex_home / f"{journal.port_id}.config.toml"
+            if codex_profile.is_file():
+                codex_profile.unlink()
+        except OSError:
+            pass
+
+        # 4. Clean `# BEGIN/END PORT-SESSION-EXCLUDE:<port-id>` in info/exclude
+        if journal.git_exclude_path:
+            try:
+                git_exclude_remove(journal.git_exclude_path, journal.port_id)
+            except OSError:
+                pass
+
+        # 5. Prune empty directories created by port-session in reverse depth order
+        for dir_str in sorted(set(journal.created_dirs), key=lambda d: (len(Path(d).parts), d), reverse=True):
+            try:
+                dp = Path(dir_str)
+                if dp.is_dir() and not os.path.islink(dp):
+                    dp.rmdir()
+            except OSError:
+                pass
+
+        # 6. Invoke target adapter cleanup & source adapter restoration
         warnings: list[DiagnosticWarning] = []
         dst_adapter = adapters.get(journal.target_vendor)
         if dst_adapter is not None:
@@ -651,7 +685,7 @@ class TransactionManager:
                     )
                 )
 
-        # 8. Persist ROLLED_BACK terminal state in rollback.json & manifest.json
+        # 7. Persist ROLLED_BACK terminal state in rollback.json & manifest.json
         journal.lifecycle_state = "ROLLED_BACK"
         atomic_write_0600(rb_path, journal.model_dump_json(indent=2) + "\n")
 
@@ -659,13 +693,13 @@ class TransactionManager:
             archive_dir / "manifest.json",
             Path(journal.workdir_realpath) / ".port_session" / journal.port_id / "manifest.json",
         ):
-            if manifest_cand.is_file():
-                try:
+            try:
+                if manifest_cand.is_file():
                     m_data = json.loads(manifest_cand.read_text(encoding="utf-8"))
                     if isinstance(m_data, dict):
                         m_data["rolled_back"] = True
                         atomic_write_0600(manifest_cand, json.dumps(m_data, indent=2) + "\n")
-                except (OSError, json.JSONDecodeError):
-                    pass
+            except (OSError, json.JSONDecodeError):
+                pass
 
         return journal, warnings

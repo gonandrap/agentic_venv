@@ -433,6 +433,8 @@ def _copy_entry_preserve_symlinks(src_p: Path, dst_p: Path) -> None:
 
     if os.path.islink(src_p):
         os.symlink(os.readlink(src_p), dst_p)
+    elif os.path.isdir(src_p):
+        shutil.copytree(src_p, dst_p, symlinks=True)
     elif os.path.isfile(src_p):
         shutil.copy2(src_p, dst_p, follow_symlinks=False)
 
@@ -521,11 +523,12 @@ def _replay_dirty_state_steps_2_to_6(
     warnings: list[DiagnosticWarning],
     copied_ignored_out: list[str],
     rel_prefix: str = "",
+    skip_rel_dir: str | None = None,
 ) -> None:
     """Execute Steps 2-6 of SPEC-01 §3.2 (reusable recursively for initialized submodules)."""
     ensure_dir_0700(stage_dir)
 
-    # Step 2: Staged index state (INDEX != DIFF_BASE) with --no-renames + checkout-index -a -f + Python D unlink
+    # Step 2: Staged index state (INDEX != DIFF_BASE) with --no-renames + D unlink + checkout-index -a -f
     staged_proc = _run_git(
         src_wt,
         "diff",
@@ -563,13 +566,8 @@ def _replay_dirty_state_steps_2_to_6(
                 f"Failed applying staged patch in {dst_wt}: {ap_staged.stderr.decode('utf-8', 'replace')}",
                 ExitCode.AUTO_ROLLED_BACK,
             )
-        co_idx = _run_git(dst_wt, "checkout-index", "-a", "-f")
-        if co_idx.returncode != 0:
-            raise PortSessionError(
-                "ERR_WORKTREE_CLONE_MISMATCH",
-                f"Failed checkout-index in {dst_wt}: {co_idx.stderr}",
-                ExitCode.AUTO_ROLLED_BACK,
-            )
+        # Unlink deleted / renamed-from paths BEFORE checkout-index so case-only renames on APFS never collide
+        dst_wt_path = Path(dst_wt)
         del_proc = _run_git(
             src_wt,
             "diff",
@@ -584,9 +582,23 @@ def _replay_dirty_state_steps_2_to_6(
         for rel_b in del_proc.stdout.split(b"\0"):
             if rel_b:
                 rel_s = rel_b.decode("utf-8", "surrogateescape")
-                victim = Path(dst_wt) / rel_s
+                victim = dst_wt_path / rel_s
                 if os.path.lexists(victim):
                     os.unlink(victim)
+                    cur_parent = victim.parent
+                    while cur_parent != dst_wt_path and cur_parent.is_dir():
+                        try:
+                            cur_parent.rmdir()
+                        except OSError:
+                            break
+                        cur_parent = cur_parent.parent
+        co_idx = _run_git(dst_wt, "checkout-index", "-a", "-f")
+        if co_idx.returncode != 0:
+            raise PortSessionError(
+                "ERR_WORKTREE_CLONE_MISMATCH",
+                f"Failed checkout-index in {dst_wt}: {co_idx.stderr}",
+                ExitCode.AUTO_ROLLED_BACK,
+            )
 
     # Step 3: Unstaged tracked diffs (WT != INDEX, ignoring submodules handled in Step 6) + 1 .A intent-to-add
     unstaged_proc = _run_git(
@@ -642,7 +654,10 @@ def _replay_dirty_state_steps_2_to_6(
         if not rel_b:
             continue
         rel_s = rel_b.decode("utf-8", "surrogateescape").rstrip("/")
-        if not rel_s or _is_internal_port_relpath(rel_s):
+        rel_posix = rel_s.replace("\\", "/")
+        if not rel_s or _is_internal_port_relpath(rel_posix):
+            continue
+        if skip_rel_dir and (rel_posix == skip_rel_dir or rel_posix.startswith(skip_rel_dir + "/")):
             continue
         src_item = Path(src_wt) / rel_s
         dst_item = Path(dst_wt) / rel_s
@@ -841,6 +856,13 @@ def clone_dirty_worktree(
 ) -> tuple[str | None, str, list[str], list[DiagnosticWarning]]:
     """Execute lossless Steps 0-7 dirty-worktree clone (SPEC-01 §3.2)."""
     real_src = canonical_path(src_wt)
+    if os.path.lexists(dst_wt):
+        raise PortSessionError(
+            "ERR_TARGET_DIR_EXISTS",
+            f"Target directory already exists: {dst_wt}",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+
     seq = detect_active_sequencer(real_src)
     if seq:
         raise PortSessionError(
@@ -852,12 +874,28 @@ def clone_dirty_worktree(
     warnings: list[DiagnosticWarning] = []
     copied_ignored: list[str] = []
 
-    # Step 0: Upsert fenced exclude for /.worktrees/ and /.port_session/ BEFORE git worktree add
+    # Step 0: Upsert fenced exclude for /.worktrees/, /.port_session/, and any in-repo custom dst_wt BEFORE worktree add
+    real_dst_pre = canonical_path(dst_wt)
     exclude_entries = ["/.worktrees/", "/.port_session/"]
     real_cwd = canonical_path(opts.cwd_realpath)
     if real_cwd != real_src and real_cwd.startswith(real_src + os.sep):
         rel_sub = os.path.relpath(real_cwd, real_src).replace("\\", "/")
         exclude_entries.append(f"/{rel_sub}/.port_session/")
+
+    skip_rel_dir: str | None = None
+    if real_dst_pre != real_src and real_dst_pre.startswith(real_src + os.sep):
+        skip_rel_dir = os.path.relpath(real_dst_pre, real_src).replace("\\", "/")
+        exclude_entries.append(f"/{skip_rel_dir}/")
+
+    src_roots = resolve_git_roots(real_src)
+    if (
+        src_roots.main_checkout_root != real_src
+        and real_dst_pre != src_roots.main_checkout_root
+        and real_dst_pre.startswith(src_roots.main_checkout_root + os.sep)
+    ):
+        rel_in_main = os.path.relpath(real_dst_pre, src_roots.main_checkout_root).replace("\\", "/")
+        exclude_entries.append(f"/{rel_in_main}/")
+
     excl_path = git_exclude_upsert(real_src, ids.port_id, exclude_entries)
 
     # Step 1: Create target worktree at exact HEAD (normal, detached, or unborn/orphan branch)
@@ -949,6 +987,7 @@ def clone_dirty_worktree(
             opts,
             warnings,
             copied_ignored,
+            skip_rel_dir=skip_rel_dir,
         )
 
         # Step 7: Post-clone porcelain=v2 equivalence verification

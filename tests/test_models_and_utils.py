@@ -1066,7 +1066,19 @@ def test_acyclic_imports_and_runtime_type_hints() -> None:
     import sys
     import typing
 
-    assert "port_session.transactions" not in sys.modules
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, port_session.models, port_session.adapters.base, "
+                "port_session.utils.paths, port_session.utils.redact, "
+                "port_session.utils.toml_merge, port_session.utils.frontmatter; "
+                "assert 'port_session.transactions' not in sys.modules"
+            ),
+        ],
+        check=True,
+    )
     for fn in (
         canonical_path,
         resolve_git_roots,

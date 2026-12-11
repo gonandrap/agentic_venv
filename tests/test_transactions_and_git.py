@@ -44,22 +44,7 @@ from port_session.git_ops import (
     resolve_worktree_plan,
     teardown_worktree_on_rollback,
 )
-
-TransactionManager: Any = None
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _load_and_isolate_transactions_module() -> Any:
-    global TransactionManager
-    had_tx = "port_session.transactions" in sys.modules
-    from port_session.transactions import TransactionManager as _TM
-
-    TransactionManager = _TM
-    try:
-        yield
-    finally:
-        if not had_tx:
-            sys.modules.pop("port_session.transactions", None)
+from port_session.transactions import TransactionManager
 
 
 def _make_ids(
@@ -1175,3 +1160,209 @@ def test_bare_linked_submodule_placement_env_skip_flags_and_empty_merge_unlink(
     assert rb_j.lifecycle_state == "ROLLED_BACK"
     assert not new_mcp_json.exists()
     assert not new_codex_toml.exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. Pair Review Regression Tests (C-1, C-2, I-1, I-2, I-3, M-1)
+# ---------------------------------------------------------------------------
+
+
+def test_c1_clone_dirty_worktree_rejects_existing_target_dir_without_data_loss(tmp_path: Path) -> None:
+    repo = _init_repo_with_commit(tmp_path / "c1_repo", branch="main")
+    existing_dst = tmp_path / "pre_existing_user_dir"
+    existing_dst.mkdir()
+    precious = existing_dst / "precious_notes.txt"
+    precious.write_text("DO NOT DELETE ME\n", encoding="utf-8")
+
+    ids = _make_ids(hex_tok="c100")
+    with pytest.raises(PortSessionError) as exc:
+        clone_dirty_worktree(
+            str(repo),
+            str(existing_dst),
+            ids,
+            tmp_path / "c1_patches",
+            PortOptions(cwd_realpath=str(repo), worktree_dir=str(existing_dst)),
+        )
+
+    assert exc.value.code == "ERR_TARGET_DIR_EXISTS"
+    assert exc.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+    assert existing_dst.is_dir()
+    assert precious.is_file()
+    assert precious.read_text(encoding="utf-8") == "DO NOT DELETE ME\n"
+
+
+def test_c2_multi_mutation_same_path_rollback_and_user_edit_protection(
+    tmp_path: Path, hermetic_env: dict[str, Path]
+) -> None:
+    archive_base = hermetic_env["port_home"]
+
+    # Repro 1: Strategy C re-renders and overwrites capsule.md via two `write_created_file` calls
+    ids1 = _make_ids(port_uuid="0193b5e2-7c40-7a11-9b88-c2011c90e3d1", hex_tok="c201")
+    arch1 = archive_base / "archives" / ids1.port_uuid
+    ws1 = tmp_path / "ws_c2_1"
+    ws1.mkdir()
+    tx1 = TransactionManager(arch1, ids1)
+    tx1.initialize(_make_journal(ids1, ws1, arch1 / "backup" / "source"))
+
+    capsule = ws1 / ".port_session" / ids1.port_id / "capsule.md"
+    tx1.write_created_file(capsule, "# Capsule v1 (hybrid)\n")
+    tx1.write_created_file(capsule, "# Capsule v2 (downgraded to capsule + warning)\n")
+    tx1.transition("COMPLETED")
+
+    # Untouched v2 MUST roll back cleanly with force=False and unlink capsule!
+    rb1, _ = TransactionManager.execute_rollback(
+        ids1.port_id, adapters={}, archive_base=archive_base, force=False, restore_source=False
+    )
+    assert rb1.lifecycle_state == "ROLLED_BACK"
+    assert not capsule.exists()
+
+    # Repro 2: `write_created_file` followed by `apply_json_merge`, then user adds a custom key
+    ids2 = _make_ids(port_uuid="0193b5e2-7c40-7a11-9b88-c2021c90e3d1", hex_tok="c202")
+    arch2 = archive_base / "archives" / ids2.port_uuid
+    ws2 = tmp_path / "ws_c2_2"
+    ws2.mkdir()
+    tx2 = TransactionManager(arch2, ids2)
+    tx2.initialize(_make_journal(ids2, ws2, arch2 / "backup" / "source"))
+
+    cfg = ws2 / "settings.json"
+    tx2.write_created_file(cfg, json.dumps({"base": 1}, indent=2) + "\n")
+    tx2.apply_json_merge(
+        cfg,
+        tracked_key_paths=[["ported"]],
+        mutator=lambda d: {**d, "ported": True},
+    )
+    tx2.transition("COMPLETED")
+
+    # User edits settings.json after port
+    user_payload = json.dumps({"base": 1, "ported": True, "userKey": "precious"}, indent=2) + "\n"
+    cfg.write_text(user_payload, encoding="utf-8")
+
+    # Rollback with force=False MUST raise ERR_ROLLBACK_MODIFIED_BY_USER with ZERO disk changes!
+    with pytest.raises(PortSessionError) as exc_mod:
+        TransactionManager.execute_rollback(
+            ids2.port_id, adapters={}, archive_base=archive_base, force=False, restore_source=False
+        )
+    assert exc_mod.value.code == "ERR_ROLLBACK_MODIFIED_BY_USER"
+    assert exc_mod.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+    assert cfg.is_file()
+    assert cfg.read_text(encoding="utf-8") == user_payload
+
+    # Rollback with force=True succeeds and unlinks cfg
+    rb2, _ = TransactionManager.execute_rollback(
+        ids2.port_id, adapters={}, archive_base=archive_base, force=True, restore_source=False
+    )
+    assert rb2.lifecycle_state == "ROLLED_BACK"
+    assert not cfg.exists()
+
+
+def test_i1_rollback_survives_permission_error_on_vendor_config_dirs(
+    tmp_path: Path, hermetic_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_base = hermetic_env["port_home"]
+    ids = _make_ids(port_uuid="0193b5e2-7c40-7a11-9b88-11011c90e3d1", hex_tok="1101")
+    arch = archive_base / "archives" / ids.port_uuid
+    ws = tmp_path / "ws_i1"
+    ws.mkdir()
+
+    tx = TransactionManager(arch, ids)
+    tx.initialize(_make_journal(ids, ws, arch / "backup" / "source"))
+    f = ws / "ported_note.md"
+    tx.write_created_file(f, "note\n")
+    tx.transition("COMPLETED")
+
+    gemini_cfg_str = str(hermetic_env["gemini_dir"] / "config")
+    codex_dir_str = str(hermetic_env["codex_dir"])
+    real_stat = Path.stat
+    real_lstat = os.lstat
+
+    def _sandbox_stat(self_p: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        s = os.fspath(self_p)
+        if s.startswith(gemini_cfg_str) or s.startswith(codex_dir_str):
+            raise PermissionError(1, "Operation not permitted", s)
+        return real_stat(self_p, *args, **kwargs)
+
+    def _sandbox_lstat(path_arg: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        s = os.fspath(path_arg)
+        if s.startswith(gemini_cfg_str) or s.startswith(codex_dir_str):
+            raise PermissionError(1, "Operation not permitted", s)
+        return real_lstat(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _sandbox_stat)
+    monkeypatch.setattr(os, "lstat", _sandbox_lstat)
+
+    rb, _ = TransactionManager.execute_rollback(
+        ids.port_id, adapters={}, archive_base=archive_base, restore_source=False
+    )
+    assert rb.lifecycle_state == "ROLLED_BACK"
+    assert not f.exists()
+
+
+def test_i2_multi_port_out_of_order_rollback_unlinks_zero_byte_agents_override(
+    tmp_path: Path, hermetic_env: dict[str, Path]
+) -> None:
+    archive_base = hermetic_env["port_home"]
+    ws = tmp_path / "ws_i2"
+    ws.mkdir()
+    override_md = ws / "AGENTS.override.md"
+    assert not override_md.exists()
+
+    ids1 = _make_ids(port_uuid="0193b5e2-7c40-7a11-9b88-11111c90e3d1", hex_tok="1111")
+    arch1 = archive_base / "archives" / ids1.port_uuid
+    tx1 = TransactionManager(arch1, ids1)
+    tx1.initialize(_make_journal(ids1, ws, arch1 / "backup" / "source"))
+    tx1.write_fenced_block(override_md, ids1.port_id, "First port instructions")
+    tx1.transition("COMPLETED")
+
+    ids2 = _make_ids(port_uuid="0193b5e2-7c40-7a11-9b88-22221c90e3d1", hex_tok="2222")
+    arch2 = archive_base / "archives" / ids2.port_uuid
+    tx2 = TransactionManager(arch2, ids2)
+    tx2.initialize(_make_journal(ids2, ws, arch2 / "backup" / "source"))
+    tx2.write_fenced_block(override_md, ids2.port_id, "Second port instructions")
+    tx2.transition("COMPLETED")
+
+    # Roll back ps-1111 FIRST (keeps ps-2222 fence)
+    TransactionManager.execute_rollback(ids1.port_id, adapters={}, archive_base=archive_base, restore_source=False)
+    assert override_md.is_file()
+    assert "Second port instructions" in override_md.read_text(encoding="utf-8")
+
+    # Roll back ps-2222 SECOND -> MUST unlink AGENTS.override.md rather than writing a 0-byte mute trap!
+    TransactionManager.execute_rollback(ids2.port_id, adapters={}, archive_base=archive_base, restore_source=False)
+    assert not override_md.exists()
+
+
+def test_i3_and_m1_untracked_nested_git_dir_custom_in_repo_worktree_and_case_rename(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo_with_commit(tmp_path / "i3_repo", branch="main")
+    (repo / "FooCase.py").write_text("case_v = 1\n", encoding="utf-8")
+    git_run(repo, "add", "FooCase.py")
+    git_run(repo, "commit", "-m", "add FooCase")
+
+    # M-1: Case-only staged rename (git mv -f FooCase.py foocase.py) on APFS
+    git_run(repo, "mv", "-f", "FooCase.py", "foocase.py")
+
+    # I-3 Repro 1: Untracked nested Git repository directory (not in .gitmodules -> `nested_git/`)
+    nested_git = repo / "vendor_scratch_repo"
+    _init_repo_with_commit(nested_git, branch="main")
+    (nested_git / "extra.txt").write_text("inside nested git\n", encoding="utf-8")
+
+    # I-3 Repro 2: Custom `--worktree-dir` nested inside `repo` outside `.worktrees/`
+    ids = _make_ids(hex_tok="1300")
+    custom_in_repo_wt = repo / "custom-wt-dir"
+
+    pre_digest = compute_porcelain_v2_digest(str(repo))
+    branch, post_digest, _, _ = clone_dirty_worktree(
+        str(repo),
+        str(custom_in_repo_wt),
+        ids,
+        tmp_path / "i3_patches",
+        PortOptions(cwd_realpath=str(repo), worktree_dir=str(custom_in_repo_wt)),
+    )
+
+    assert branch == f"port/{ids.port_id}/main"
+    assert post_digest == pre_digest
+    assert compute_porcelain_v2_digest(str(repo)) == pre_digest
+    assert compute_porcelain_v2_digest(str(custom_in_repo_wt)) == pre_digest
+    assert (custom_in_repo_wt / "vendor_scratch_repo" / "extra.txt").read_text(encoding="utf-8") == "inside nested git\n"
+    assert (custom_in_repo_wt / "vendor_scratch_repo" / ".git").exists()
+    assert (custom_in_repo_wt / "foocase.py").read_text(encoding="utf-8") == "case_v = 1\n"
