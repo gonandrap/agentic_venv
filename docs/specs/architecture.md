@@ -79,7 +79,7 @@ flowchart TD
     TX --> GIT & UT
     GIT --> UT --> MOD["models.py"]
 ```
-*(Strict Acyclic Rule: `translators/*` and `transactions.py` never import `adapters/*` at runtime; `transactions.py` imports `VendorAdapter` strictly under `from __future__ import annotations` + `if TYPE_CHECKING:`.)*
+*(Strict Acyclic Rule: `translators/*` and `transactions.py` never import `adapters/*` at runtime; `transactions.py` imports `VendorAdapter` and `adapters/base.py` imports `TransactionManager` strictly under `from __future__ import annotations` + `if TYPE_CHECKING:`.)*
 
 ---
 
@@ -352,6 +352,6 @@ class Orchestrator:
 
 # cli.py
 def build_parser() -> argparse.ArgumentParser: ...   # Custom error() -> exit 2 ERR_INVALID_ARGUMENTS; default 'port' subcommand
-def main(argv: list[str] | None = None) -> int: ...  # Emits PortResult JSON on --json; maps PortSessionError -> ExitCode (0|1|2|3)
+def main(argv: list[str] | None = None) -> int: ...  # Flattens ManifestV2 | PortResult(exclude={'manifest'}) on --json; maps PortSessionError -> 0|1|2|3
 ```
 - **Supervised Launcher & Offline TDD Suite (`tests/`):** `launch_supervised_child` runs `subprocess.run(argv, cwd=target_cwd, check=False)` forwarding `SIGINT`/`SIGTERM`/`SIGHUP`, unlinking `ephemeral_paths` (`pu-<hex>/`, `0600` temp configs) in `finally:`, and prompting/auto-executing `< 5.0s` crash rollback (`--auto-rollback-on-crash` -> exit `3`). `tests/` covers unit, real temporary `git` worktree/SQLite WAL integration, and mock-CLI 6-pair E2E matrices with zero network or paid API calls.
