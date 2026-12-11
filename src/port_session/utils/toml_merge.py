@@ -154,26 +154,26 @@ def merge_codex_4layer_config(
     net_candidates = [x for x in (l4_net, l2_net, repo_net, priv_net) if x is not None]
     full_net = all(net_candidates) if net_candidates else None
 
-    # Build Layer 2 (.codex/config.toml) when trusted (ZERO private_patch values!)
+    # Build Layer 2 (.codex/config.toml) when trusted (strictly repo-scoped: ZERO l4_* or private_patch values!)
     layer2_out: str | None = None
     if trusted:
         l2_mutated = False
         if repo_dev_fenced:
-            l2_repo_dev = "\n\n---\n\n".join(p for p in (l4_dev, l2_dev_clean, repo_dev_fenced) if p)
+            l2_repo_dev = "\n\n---\n\n".join(p for p in (l2_dev_clean, repo_dev_fenced) if p)
             l2_doc["developer_instructions"] = l2_repo_dev
             l2_mutated = True
         if repo_max is not None:
-            l2_doc["project_doc_max_bytes"] = max(l4_max or 32768, l2_max or 32768, int(repo_max))
+            l2_doc["project_doc_max_bytes"] = max(l2_max or 32768, int(repo_max))
             l2_mutated = True
         if repo_fb:
-            l2_doc["project_doc_fallback_filenames"] = _unique_ordered([*l4_fb, *l2_fb, *repo_fb])
+            l2_doc["project_doc_fallback_filenames"] = _unique_ordered([*l2_fb, *repo_fb])
             l2_mutated = True
         if repo_roots is not None or repo_net is not None:
             sww_tbl = _ensure_subtable(l2_doc, "sandbox_workspace_write")
             if repo_roots is not None:
-                sww_tbl["writable_roots"] = _unique_ordered([*(l4_roots or []), *(l2_roots or []), *repo_roots])
+                sww_tbl["writable_roots"] = _unique_ordered([*(l2_roots or []), *repo_roots])
             if repo_net is not None:
-                eff_repo_net = all(x for x in (l4_net, l2_net, repo_net) if x is not None)
+                eff_repo_net = all(x for x in (l2_net, repo_net) if x is not None)
                 sww_tbl["network_access"] = eff_repo_net
             l2_mutated = True
         if isinstance(repo_patch.get("mcp_servers"), dict) and repo_patch["mcp_servers"]:
@@ -187,20 +187,18 @@ def merge_codex_4layer_config(
                 l2_doc[extra_k] = extra_v
                 l2_mutated = True
 
-        if l2_mutated or l2_existed:
+        if l2_mutated:
             layer2_out = tomlkit.dumps(l2_doc)
 
-    # Build Layer 3 ($CODEX_HOME/ps-<hex>.config.toml)
+    # Build Layer 3 ($CODEX_HOME/ps-<hex>.config.toml) with full 4-layer merged state
     l3_doc = tomlkit.document()
     if full_dev:
         l3_doc["developer_instructions"] = full_dev
-    if full_max is not None and (priv_max is not None or not trusted):
+    if full_max is not None:
         l3_doc["project_doc_max_bytes"] = full_max
-    if full_fb and (priv_fb or not trusted):
+    if full_fb:
         l3_doc["project_doc_fallback_filenames"] = full_fb
-    if (full_roots is not None and (priv_roots is not None or not trusted)) or (
-        full_net is not None and (priv_net is not None or not trusted)
-    ):
+    if full_roots is not None or full_net is not None:
         l3_sww = _ensure_subtable(l3_doc, "sandbox_workspace_write")
         if full_roots is not None:
             l3_sww["writable_roots"] = full_roots
@@ -334,9 +332,11 @@ def remove_ported_toml_keys(
     bak_doc = tomlkit.parse(backup_toml_text) if backup_toml_text and backup_toml_text.strip() else None
 
     # Strip <!-- BEGIN/END PORT-SESSION:<port_id> --> fence inside developer_instructions if present
+    had_dev_fence = False
     if "developer_instructions" in doc and isinstance(doc["developer_instructions"], str):
         orig_dev = str(doc["developer_instructions"])
         if f"PORT-SESSION:{port_id}" in orig_dev:
+            had_dev_fence = True
             cleaned_dev = _strip_dev_fence(orig_dev, port_id)
             if cleaned_dev:
                 doc["developer_instructions"] = cleaned_dev
@@ -357,8 +357,7 @@ def remove_ported_toml_keys(
                 _lookup_segments(bak_doc, ["developer_instructions"]) if bak_doc is not None else (False, None)
             )
             if "developer_instructions" in doc:
-                cur_dev = str(doc["developer_instructions"])
-                if f"PORT-SESSION:{port_id}" not in orig_dev if "orig_dev" in locals() else True:
+                if not had_dev_fence:
                     if existed_dev:
                         doc["developer_instructions"] = bak_dev
                     else:

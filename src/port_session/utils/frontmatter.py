@@ -26,9 +26,11 @@ def parse_frontmatter(md: str) -> tuple[dict[str, Any], str]:
     except yaml.YAMLError:
         return {}, md
 
+    if parsed is None:
+        return {}, body
     if isinstance(parsed, dict):
         return parsed, body
-    return {}, body
+    return {}, md
 
 
 def _escape_dq(val: str) -> str:
@@ -91,22 +93,23 @@ def expand_brace_globs(pattern: str) -> list[str]:
             depth += 1
         elif ch == "}" and depth > 0:
             depth -= 1
-            if depth == 0 and start_idx != -1 and comma_positions:
-                prefix = pattern[:start_idx]
-                suffix = pattern[idx + 1 :]
-                inner = pattern[start_idx + 1 : idx]
-                parts: list[str] = []
-                last = 0
-                for c_pos in comma_positions:
-                    rel_pos = c_pos - (start_idx + 1)
-                    parts.append(inner[last:rel_pos])
-                    last = rel_pos + 1
-                parts.append(inner[last:])
-                results: list[str] = []
-                for part in parts:
-                    results.extend(expand_brace_globs(f"{prefix}{part}{suffix}"))
-                return results
-            start_idx = -1
+            if depth == 0:
+                if start_idx != -1 and comma_positions:
+                    prefix = pattern[:start_idx]
+                    suffix = pattern[idx + 1 :]
+                    inner = pattern[start_idx + 1 : idx]
+                    parts: list[str] = []
+                    last = 0
+                    for c_pos in comma_positions:
+                        rel_pos = c_pos - (start_idx + 1)
+                        parts.append(inner[last:rel_pos])
+                        last = rel_pos + 1
+                    parts.append(inner[last:])
+                    results: list[str] = []
+                    for part in parts:
+                        results.extend(expand_brace_globs(f"{prefix}{part}{suffix}"))
+                    return results
+                start_idx = -1
         elif ch == "," and depth == 1:
             comma_positions.append(idx)
     return [pattern]
@@ -167,6 +170,8 @@ def strip_markdown_fence(text: str, port_id: str) -> str:
     if not text:
         return ""
 
+    had_leading_nl = text.startswith(("\n", "\r\n"))
+    had_trailing_nl = text.endswith("\n")
     fence_re = re.compile(
         r"\r?\n?<!-- BEGIN PORT-SESSION:"
         + re.escape(port_id)
@@ -178,4 +183,9 @@ def strip_markdown_fence(text: str, port_id: str) -> str:
     stripped = re.sub(r"\n{3,}", "\n\n", stripped)
     if not stripped.strip():
         return ""
+    if not had_leading_nl:
+        stripped = stripped.lstrip("\r\n")
+    stripped = stripped.rstrip("\r\n")
+    if had_trailing_nl:
+        stripped += "\n"
     return stripped

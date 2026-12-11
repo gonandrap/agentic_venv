@@ -1095,3 +1095,161 @@ def test_acyclic_imports_and_runtime_type_hints() -> None:
         hints = typing.get_type_hints(fn)
         assert "return" in hints
 
+
+# ---------------------------------------------------------------------------
+# 8. Pair Review Regression Tests (C-1, C-2, I-1, I-2, M-1..M-3)
+# ---------------------------------------------------------------------------
+
+
+def test_c1_codex_4layer_never_leaks_layer4_into_layer2_and_noop_returns_none(tmp_path: Path) -> None:
+    u_toml = tmp_path / "global_config.toml"
+    p_toml = tmp_path / "workspace_config.toml"
+    u_toml.write_text(
+        'developer_instructions = "My global ~/.codex private instruction"\n'
+        "project_doc_max_bytes = 65536\n"
+        'project_doc_fallback_filenames = ["GLOBAL_NOTES.md"]\n'
+        "[sandbox_workspace_write]\n"
+        'writable_roots = ["/Users/me/other-private-repo"]\n'
+        "network_access = false\n",
+        encoding="utf-8",
+    )
+
+    # 1. p_toml does not exist before port; repo_patch writes developer_instructions
+    l2, l3, cli_c = merge_codex_4layer_config(
+        u_toml,
+        p_toml,
+        repo_patch={"developer_instructions": "Repo rule"},
+        private_patch={},
+        port_id="ps-4f2a",
+        trusted=True,
+    )
+    assert l2 is not None
+    assert "My global ~/.codex private instruction" not in l2
+    assert "/Users/me/other-private-repo" not in l2
+    assert "GLOBAL_NOTES.md" not in l2
+
+    # Layer 3 profile retains full 4-layer merged state
+    assert "My global ~/.codex private instruction" in l3
+    assert "Repo rule" in l3
+    assert "/Users/me/other-private-repo" in l3
+    assert "GLOBAL_NOTES.md" in l3
+    # Because Layer 2 defines developer_instructions without Layer 4's global instruction, cli_c protects Layer 4!
+    assert any(
+        arg.startswith("developer_instructions=") and "My global ~/.codex private instruction" in arg
+        for arg in cli_c
+    )
+
+    # Rollback on newly created p_toml (backup_toml_text=None) leaves 0 non-whitespace bytes!
+    reverted_new_l2 = remove_ported_toml_keys(l2, "ps-4f2a", [["developer_instructions"]], backup_toml_text=None)
+    assert reverted_new_l2.strip() == ""
+
+    # 2. When repo_patch == {} on an existing p_toml, layer2_out MUST be None (zero no-op mutation!)
+    p_toml.write_text("[sandbox_workspace_write]\nwritable_roots = []\n", encoding="utf-8")
+    l2_noop, l3_noop, cli_c_noop = merge_codex_4layer_config(
+        u_toml,
+        p_toml,
+        repo_patch={},
+        private_patch={"writable_roots": ["/extra"]},
+        port_id="ps-4f2a",
+        trusted=True,
+    )
+    assert l2_noop is None
+    assert "/Users/me/other-private-repo" in l3_noop
+    assert any(arg.startswith("sandbox_workspace_write.writable_roots=") for arg in cli_c_noop)
+
+
+def test_c2_scrub_text_preserves_compact_host_port_email_json_and_escaped_bearer() -> None:
+    # Compact JSON with host:port followed by an email address MUST NOT match as URL basic-auth!
+    compact_json = json.dumps(
+        {"urls": ["http://localhost:5432"], "user": "alice@example.com"},
+        separators=(",", ":"),
+    )
+    scrubbed_compact, n_compact = scrub_text(compact_json)
+    assert n_compact == 0
+    assert scrubbed_compact == compact_json
+    assert json.loads(scrubbed_compact) == {"urls": ["http://localhost:5432"], "user": "alice@example.com"}
+
+    # Double-stringified JSON with Authorization: Bearer header MUST NOT swallow \" escape!
+    double_hdr = json.dumps(json.dumps({"hdr": "Authorization: Bearer my_secret_bearer_tok_123"}))
+    scrubbed_hdr, n_hdr = scrub_text(double_hdr)
+    assert n_hdr == 1
+    inner_obj = json.loads(json.loads(scrubbed_hdr))
+    assert inner_obj == {"hdr": "Authorization: Bearer [REDACTED:AUTH_SECRET]"}
+
+
+def test_i1_i2_nested_brace_globs_and_horizontal_rule_markdown() -> None:
+    # I-1: Nested braces expand recursively to all 6 patterns
+    nested = expand_brace_globs("src/{a,{b,c}}/*.{ts,tsx}")
+    assert nested == [
+        "src/a/*.ts",
+        "src/a/*.tsx",
+        "src/b/*.ts",
+        "src/b/*.tsx",
+        "src/c/*.ts",
+        "src/c/*.tsx",
+    ]
+
+    # I-2: Markdown starting with horizontal rule --- followed by prose + --- preserves entire document
+    hr_md = "---\n\nParagraph between horizontal rules\n\n---\n\nBottom section\n"
+    meta, body = parse_frontmatter(hr_md)
+    assert meta == {}
+    assert body == hr_md
+
+    # Empty / comment-only frontmatter still strips cleanly
+    empty_fm = "---\n# comment only\n---\nActual body\n"
+    meta_empty, body_empty = parse_frontmatter(empty_fm)
+    assert meta_empty == {}
+    assert body_empty == "Actual body\n"
+
+
+def test_m1_m2_m3_git_env_override_clean_fence_strip_and_non_overlapping_stub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M-1: _git_env unconditionally overrides inherited GIT_CONFIG_GLOBAL / GIT_CONFIG_NOSYSTEM
+    from port_session.utils.paths import _git_env
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/nonexistent/blocked/.gitconfig-personal")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    ge = _git_env()
+    assert ge["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert ge["GIT_CONFIG_NOSYSTEM"] == "1"
+
+    # M-2: Byte-clean leading & trailing newline cleanup in strip_markdown_fence
+    doc = "## Gemini Added Memories\n- Fact 1\n"
+    fenced_top = upsert_markdown_fence(doc, "ps-4f2a", "", "Injected above", before_heading="## Gemini Added Memories")
+    assert fenced_top.startswith("<!-- BEGIN PORT-SESSION:ps-4f2a -->")
+    assert strip_markdown_fence(fenced_top, "ps-4f2a") == doc
+
+    doc_eof = "# Title\nBody line.\n"
+    fenced_eof = upsert_markdown_fence(doc_eof, "ps-4f2a", "", "Injected at EOF")
+    assert strip_markdown_fence(fenced_eof, "ps-4f2a") == doc_eof
+
+    # M-3: 25-line >16 KB output does not duplicate lines 5..19 in tail_lines
+    twenty_five_lines = [f"L{idx:02d}:" + ("Z" * 800) for idx in range(25)]
+    big_25 = "\n".join(twenty_five_lines)
+    assert len(big_25.encode("utf-8")) > 16_384
+    ir = SessionIR(
+        source_vendor="codex",
+        source_cli_version="0.174.0",
+        session_id="0193b5e2-7c40-7a11-9b88-4f2a1c90e3d1",
+        source_cwd_realpath=str(tmp_path),
+        turns=[
+            IRTurn(
+                turn_index=0,
+                timestamp="2026-12-11T19:00:00Z",
+                user_kind="human",
+                user_text="hi",
+                steps=[
+                    IRAssistantStep(
+                        tool_pairs=[IRToolPair(call_id="call_1", tool_name="exec_command", output_text=big_25)]
+                    )
+                ],
+            )
+        ],
+    )
+    ext_ir, _ = externalize_blobs(ir, tmp_path / "blobs")
+    stub = ext_ir.turns[0].steps[0].tool_pairs[0].output_text
+    _, after_marker = stub.split("] ...\n", 1)
+    for early_idx in range(5, 20):
+        assert f"L{early_idx:02d}:" not in after_marker
+

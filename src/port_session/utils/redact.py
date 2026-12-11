@@ -50,8 +50,8 @@ _SEC_GITHUB_RE = re.compile(
 )
 _SEC_GOOGLE_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b|\bya29\.[0-9A-Za-z_-]{20,}\b")
 _SEC_AWS_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
-_SEC_AUTH_HDR_RE = re.compile(r'(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"\'`]+)')
-_SEC_AUTH_URL_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s?#]+@)")
+_SEC_AUTH_HDR_RE = re.compile(r"""(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"'`\\,;)}\]>]+)""")
+_SEC_AUTH_URL_RE = re.compile(r"""(https?://)([^/\s:@"'`\\<>\[\]{}(),;]+:[^/\s?#"'`\\<>\[\]{}(),;]+@)""")
 _SEC_ENTROPY_KV_RE = re.compile(
     r'(?i)([A-Za-z0-9_.-]*(?:secret|token|password|passwd|api[-_]?key|private[-_]?key|access[-_]?key|signing[-_]?key|auth[-_]?key|credential)[A-Za-z0-9_.-]*(?:\\?["\'])?\s*[:=]\s*)'
     r'(?:\\"((?:[^"\\\s\r\n]|\\[^"])+)\\"|(?<!\\)"([^"\s\r\n]+)"|\'([^\'\s\r\n]+)\'|([^\s"\',;})\]#\\]+))'
@@ -230,7 +230,7 @@ def _build_text_stub(text: str, byte_len: int, sha: str, blob_path: Path) -> str
 
     lines = text.splitlines()
     head_lines = lines[:20]
-    tail_lines = lines[-20:] if len(lines) > 20 else []
+    tail_lines = lines[max(20, len(lines) - 20) :] if len(lines) > 20 else []
 
     head_str = _truncate_utf8("\n".join(head_lines), budget // 2 if tail_lines else budget)
     rem_budget = max(0, budget - len(head_str.encode("utf-8")))

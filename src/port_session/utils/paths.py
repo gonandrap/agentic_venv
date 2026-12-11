@@ -27,8 +27,8 @@ canon_path = canonical_path
 
 def _git_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("GIT_CONFIG_GLOBAL", "/dev/null")
-    env.setdefault("GIT_CONFIG_NOSYSTEM", "1")
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
 
 
