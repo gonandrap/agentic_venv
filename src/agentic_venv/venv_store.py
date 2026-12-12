@@ -1068,9 +1068,43 @@ def _compile_venv_runtime(
                         cfg_doc["skills"] = skills_sup
                 atomic_write_0600(cfg_path, tomlkit.dumps(cfg_doc))
 
+            tx_ag_mem = tx_dir / "agent-memory"
+            if tx_ag_mem.is_dir():
+                perm_ag_mem = ensure_dir_0700(venv_dir / "vendor_home" / vendor / "agent-memory")
+                _move_tree_contents(tx_ag_mem, perm_ag_mem)
+                old_ag_prefix = str(tx_ag_mem)
+                new_ag_prefix = str(perm_ag_mem)
+                relocated_dirs: list[str] = []
+                updated_flags: list[str] = []
+                for tok in env_res.cli_flags:
+                    if tok == old_ag_prefix or tok.startswith(old_ag_prefix + os.sep):
+                        mapped = new_ag_prefix + tok[len(old_ag_prefix) :]
+                        updated_flags.append(mapped)
+                        if mapped not in relocated_dirs:
+                            relocated_dirs.append(mapped)
+                    else:
+                        updated_flags.append(tok)
+                env_res.cli_flags = updated_flags
+
+                if vendor == "codex" and relocated_dirs:
+                    prof_p = venv_dir / "vendor_home" / "codex" / f"{ids.port_id}.config.toml"
+                    if prof_p.is_file():
+                        prof_doc = tomlkit.parse(prof_p.read_text(encoding="utf-8"))
+                        if "sandbox_workspace_write" not in prof_doc or not isinstance(
+                            prof_doc["sandbox_workspace_write"], dict
+                        ):
+                            prof_doc["sandbox_workspace_write"] = tomlkit.table()
+                        sww = prof_doc["sandbox_workspace_write"]
+                        cur_roots = [str(x) for x in (sww.get("writable_roots") or [])]
+                        for rd in relocated_dirs:
+                            if rd not in cur_roots:
+                                cur_roots.append(rd)
+                        sww["writable_roots"] = cur_roots
+                        atomic_write_0600(prof_p, tomlkit.dumps(prof_doc))
+
         _rewrite_tree_text(build_wt, str(build_wt), workdir_realpath)
-        if vendor == "codex":
-            _rewrite_tree_text(venv_dir / "vendor_home" / "codex", str(build_wt), workdir_realpath)
+        _rewrite_tree_text(venv_dir / "vendor_home", str(build_wt), workdir_realpath)
+        env_res.cli_flags = [tok.replace(str(build_wt), workdir_realpath) for tok in env_res.cli_flags]
         _move_tree_contents(build_wt, overlay_root)
         return env_res
     finally:

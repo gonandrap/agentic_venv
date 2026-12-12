@@ -956,3 +956,87 @@ def test_codex_hook_overlay_cleanliness_runner_exception_unmount_keep_worktree_a
     assert not wt_dir.exists()
     assert kept_wt_path.is_dir()
     assert not (kept_wt_path / ".claude" / "skills" / "temp-mounted").exists()
+
+
+def test_review_round1_agy_perm_paths_and_global_subagent_memory_add_dir(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    del hermetic_env
+    repo = _init_git_repo(tmp_path / "r1_repo")
+    store = VenvStore(home=tmp_path / "r1_store")
+    sha = "f" * 64
+
+    # Finding 1: relative file_read / file_write permission rules on agy (and claude) must resolve to
+    # workdir_realpath inside vendor_home/agy-settings.json (0600) with zero _build_wt leaks.
+    perm_bundle = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000091",
+        src_roots=_make_roots(repo),
+        permissions=PermissionProfile(
+            tier=2,
+            rules=[
+                PermissionRule(decision="deny", kind="file_read", target_expr="./.env"),
+                PermissionRule(decision="allow", kind="file_write", target_expr="src/**"),
+            ],
+        ),
+        memories=[
+            MemoryItem(
+                logical_name="notes.md",
+                content="Global subagent persistent notes\n",
+                sha256=sha,
+                agent_name="reviewer",
+                kind="subagent",
+                scope="global",
+            )
+        ],
+        subagents=[
+            SubagentItem(
+                name="reviewer",
+                scope="global",
+                description="Code reviewer",
+                body_markdown="Review carefully.\n",
+                sha256=sha,
+            )
+        ],
+    )
+
+    ag_dir, _ = store.create_venv("r1-agy", vendor="agy", workdir=str(repo), seed_harness=perm_bundle)
+    ag_settings_path = ag_dir / "vendor_home" / "agy-settings.json"
+    assert ag_settings_path.is_file()
+    assert stat.S_IMODE(ag_settings_path.stat().st_mode) == 0o600
+    raw_ag_settings = ag_settings_path.read_text(encoding="utf-8")
+    assert "_build_wt" not in raw_ag_settings
+    ag_settings = json.loads(raw_ag_settings)
+    assert f"read_file({repo}/.env)" in ag_settings["permissions"]["deny"]
+    assert f"write_file({repo}/src/**)" in ag_settings["permissions"]["allow"]
+
+    # Finding 2: global subagent memory --add-dir must relocate out of deleted _tx/agent-memory into
+    # permanent vendor_home/<vendor>/agent-memory/<agent> on both claude and codex.
+    for target_v in ("claude", "codex"):
+        v_dir, _ = store.create_venv(
+            f"r1-{target_v}",
+            vendor=target_v,
+            workdir=str(repo),
+            seed_harness=perm_bundle,
+            seed_content=_seed_two_turns(repo),
+        )
+        for vh_file in (v_dir / "vendor_home").rglob("*"):
+            if vh_file.is_file() and not os.path.islink(vh_file) and vh_file.suffix in (".json", ".toml", ".md"):
+                assert "_build_wt" not in vh_file.read_text(encoding="utf-8")
+
+        captured_argv: list[str] = []
+
+        def _capture_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+            captured_argv.extend(argv)
+            return 0
+
+        assert store.run_venv(f"r1-{target_v}", headless_prompt="check review notes", runner_fn=_capture_runner) == 0
+        assert "--add-dir" in captured_argv
+        add_idx = captured_argv.index("--add-dir")
+        add_dir_val = Path(captured_argv[add_idx + 1])
+        assert "_tx" not in str(add_dir_val)
+        assert add_dir_val == v_dir / "vendor_home" / target_v / "agent-memory" / "reviewer"
+        assert add_dir_val.is_dir()
+        assert (add_dir_val / "notes.md").read_text(encoding="utf-8") == "Global subagent persistent notes\n"
+        if target_v == "codex" and "resume" in captured_argv:
+            assert add_idx < captured_argv.index("resume")
