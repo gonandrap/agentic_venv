@@ -1136,3 +1136,58 @@ def test_final_review_scope_project_no_user_perm_bleed_and_live_cli_flags(
     assert p_val == "Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\nContinue task"
     assert ag_argv[-1] == "--extra-agy"
 
+
+
+def test_macos_keychain_oauth_bridge_relocates_turn0_and_resumes_jsonl_path(
+    hermetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When macOS Keychain login is active (no CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY, or .credentials.json),
+    run_venv uses --setting-sources + --strict-mcp-config, relocates Turn-0 ledger into vendor_home, and resumes via JSONL path.
+    """
+    monkeypatch.setattr("agentic_venv.venv_store.sys.platform", "darwin")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    cred_f = hermetic_env["claude_dir"] / ".credentials.json"
+    if cred_f.exists():
+        cred_f.unlink()
+
+    repo = _init_git_repo(tmp_path / "kc_repo")
+    mock_claude = hermetic_env["mock_bin"] / "claude"
+    mock_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys, uuid\n"
+        "assert 'CLAUDE_CONFIG_DIR' not in os.environ, 'CLAUDE_CONFIG_DIR must not break macOS Keychain'\n"
+        "assert '--strict-mcp-config' in sys.argv\n"
+        "argv = sys.argv[1:]\n"
+        "cwd = os.path.realpath(os.getcwd())\n"
+        "slug = ''.join(c if c.isalnum() else '-' for c in cwd)\n"
+        "if '--session-id' in argv:\n"
+        "    sid = argv[argv.index('--session-id') + 1]\n"
+        "    jf = pathlib.Path.home() / '.claude' / 'projects' / slug / f'{sid}.jsonl'\n"
+        "    jf.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    u1, a1 = str(uuid.uuid4()), str(uuid.uuid4())\n"
+        "    jf.write_text(\n"
+        "        json.dumps({'parentUuid': None, 'isSidechain': False, 'cwd': cwd, 'sessionId': sid, 'type': 'user', 'message': {'role': 'user', 'content': 'Turn0'}, 'uuid': u1}) + '\\n' +\n"
+        "        json.dumps({'parentUuid': u1, 'isSidechain': False, 'cwd': cwd, 'sessionId': sid, 'type': 'assistant', 'message': {'id': 'm1', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'Ack0'}]}, 'uuid': a1}) + '\\n'\n"
+        "    )\n"
+        "elif '--resume' in argv:\n"
+        "    res = pathlib.Path(argv[argv.index('--resume') + 1])\n"
+        "    assert res.is_file() and 'vendor_home/claude' in res.as_posix()\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    mock_claude.chmod(0o755)
+
+    store = VenvStore()
+    v_dir, _ = store.create_venv("kc-claude", vendor="claude", workdir=str(repo))
+    assert store.run_venv("kc-claude", headless_prompt="Turn0") == 0
+
+    _, meta1 = store.load_venv(v_dir)
+    assert meta1.synced_turn_count == 1
+    assert store._find_claude_ledger_path(v_dir, meta1.pinned_session_id) is not None
+    # Host ~/.claude/projects/<slug> cleaned up after relocation!
+    host_slug = Path.home() / ".claude" / "projects" / encode_claude_project_slug(str(repo))
+    assert not host_slug.exists()
+
+    # Turn 1 resumes directly from vendor_home JSONL file path!
+    assert store.run_venv("kc-claude", headless_prompt="Turn1") == 0

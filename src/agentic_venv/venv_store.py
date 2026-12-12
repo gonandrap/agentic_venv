@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from typing import Any
 
@@ -1674,13 +1675,20 @@ class VenvStore:
         return meta
 
     @staticmethod
-    def _has_claude_ledger(venv_dir: Path, session_id: str | None) -> bool:
+    def _find_claude_ledger_path(venv_dir: Path, session_id: str | None) -> Path | None:
         if not session_id:
-            return False
+            return None
         cl_home = venv_dir / "vendor_home" / "claude"
-        if any((cl_home / "projects").glob(f"*/{session_id}.jsonl")) if (cl_home / "projects").is_dir() else False:
-            return True
-        return (venv_dir / "vendor_home" / "claude-bootstrap" / f"{session_id}.jsonl").is_file()
+        if (cl_home / "projects").is_dir():
+            hits = sorted((cl_home / "projects").glob(f"*/{session_id}.jsonl"))
+            if hits:
+                return hits[0]
+        boot = venv_dir / "vendor_home" / "claude-bootstrap" / f"{session_id}.jsonl"
+        return boot if boot.is_file() else None
+
+    @staticmethod
+    def _has_claude_ledger(venv_dir: Path, session_id: str | None) -> bool:
+        return VenvStore._find_claude_ledger_path(venv_dir, session_id) is not None
 
     @staticmethod
     def _has_codex_rollout(venv_dir: Path, session_id: str | None) -> bool:
@@ -1734,31 +1742,56 @@ class VenvStore:
         scope_mode = str(st_meta.get("scope") or "empty")
         extra = list(extra_args or [])
 
+        use_macos_keychain_bridge = (
+            meta.vendor == "claude"
+            and sys.platform == "darwin"
+            and runner_fn is None
+            and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+            and not os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            and not (host_claude_dir / ".credentials.json").is_file()
+            and not (Path.home() / ".claude" / ".credentials.json").is_file()
+        )
+        host_cl_slug_dir = host_claude_dir / "projects" / encode_claude_project_slug(meta.workdir_realpath)
+        pre_host_cl_slug_existed = host_cl_slug_dir.exists()
+
         if not meta.worktree_managed and not meta.overlay_mounted:
             self.mount_overlay(venv_dir)
 
         try:
             child_env = os.environ.copy()
             if meta.vendor == "claude":
-                child_env["CLAUDE_CONFIG_DIR"] = str(venv_dir / "vendor_home" / "claude")
                 child_env["CLAUDE_CODE_TMPDIR"] = str(ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp"))
                 argv = ["claude"]
-                if scope_mode in ("empty", "user"):
-                    argv.extend(["--setting-sources", "user,local"])
                 assert meta.pinned_session_id is not None
-                if self._has_claude_ledger(venv_dir, meta.pinned_session_id):
-                    res_arg = str(st_meta.get("claude_resume_arg") or meta.pinned_session_id)
-                    argv.extend(["--resume", res_arg])
+                ledger_p = self._find_claude_ledger_path(venv_dir, meta.pinned_session_id)
+                if use_macos_keychain_bridge:
+                    src_Csv = "local" if scope_mode in ("empty", "user") else "project,local"
+                    argv.extend(["--setting-sources", src_Csv, "--strict-mcp-config"])
+                    ws_mcp = Path(meta.workdir_realpath) / ".mcp.json"
+                    if scope_mode in ("project", "both") and ws_mcp.is_file() and "--mcp-config" not in cli_flags:
+                        argv.extend(["--mcp-config", str(ws_mcp)])
+                    if ledger_p is not None:
+                        argv.extend(["--resume", str(ledger_p)])
+                    else:
+                        argv.extend(["--session-id", meta.pinned_session_id])
+                    env_patch = {"CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"]}
                 else:
-                    argv.extend(["--session-id", meta.pinned_session_id])
+                    child_env["CLAUDE_CONFIG_DIR"] = str(venv_dir / "vendor_home" / "claude")
+                    if scope_mode in ("empty", "user"):
+                        argv.extend(["--setting-sources", "user,local"])
+                    if ledger_p is not None:
+                        res_arg = str(st_meta.get("claude_resume_arg") or meta.pinned_session_id)
+                        argv.extend(["--resume", res_arg])
+                    else:
+                        argv.extend(["--session-id", meta.pinned_session_id])
+                    env_patch = {
+                        "CLAUDE_CONFIG_DIR": child_env["CLAUDE_CONFIG_DIR"],
+                        "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
+                    }
                 argv.extend(cli_flags)
                 if headless_prompt is not None:
                     argv.extend(["-p", headless_prompt])
                 argv.extend(extra)
-                env_patch: dict[str, str | None] = {
-                    "CLAUDE_CONFIG_DIR": child_env["CLAUDE_CONFIG_DIR"],
-                    "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
-                }
 
             elif meta.vendor == "codex":
                 child_env["CODEX_HOME"] = str(venv_dir / "vendor_home" / "codex")
@@ -1841,12 +1874,26 @@ class VenvStore:
                     if found_cx:
                         cur_meta.pinned_session_id = found_cx[0].session_id
                         self._save_meta(venv_dir, cur_meta)
-                elif cur_meta.vendor == "claude" and not self._has_claude_ledger(venv_dir, cur_meta.pinned_session_id):
-                    with _isolated_vendor_env(venv_dir):
-                        found_cl = ClaudeAdapter().discover_sessions(cur_meta.workdir_realpath, include_all=True)
-                    if found_cl:
-                        cur_meta.pinned_session_id = found_cl[0].session_id
-                        self._save_meta(venv_dir, cur_meta)
+                elif cur_meta.vendor == "claude":
+                    if use_macos_keychain_bridge and cur_meta.pinned_session_id:
+                        sid_c = cur_meta.pinned_session_id
+                        host_jf = host_cl_slug_dir / f"{sid_c}.jsonl"
+                        if host_jf.is_file():
+                            dst_slug = ensure_dir_0700(
+                                venv_dir / "vendor_home" / "claude" / "projects" / host_cl_slug_dir.name
+                            )
+                            shutil.move(str(host_jf), str(dst_slug / f"{sid_c}.jsonl"))
+                            host_aux = host_cl_slug_dir / sid_c
+                            if host_aux.is_dir():
+                                shutil.move(str(host_aux), str(dst_slug / sid_c))
+                            if not pre_host_cl_slug_existed:
+                                shutil.rmtree(host_cl_slug_dir, ignore_errors=True)
+                    if not self._has_claude_ledger(venv_dir, cur_meta.pinned_session_id):
+                        with _isolated_vendor_env(venv_dir):
+                            found_cl = ClaudeAdapter().discover_sessions(cur_meta.workdir_realpath, include_all=True)
+                        if found_cl:
+                            cur_meta.pinned_session_id = found_cl[0].session_id
+                            self._save_meta(venv_dir, cur_meta)
 
                 self.sync_from_live_venv(venv_dir)
             finally:
