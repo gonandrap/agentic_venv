@@ -1,5 +1,5 @@
-"""port-session: Cross-vendor AI coding session porter."""
+"""agentic-venv: Conda-style isolated agentic virtual environments and cross-vendor snapshots."""
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

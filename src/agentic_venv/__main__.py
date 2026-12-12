@@ -1,8 +1,6 @@
-"""Module entrypoint for `python -m agentic_venv` (ARCH-01 §2)."""
+"""Module entrypoint for `python -m agentic_venv`."""
 
 from __future__ import annotations
-
-import sys
 
 from agentic_venv.cli import main
 

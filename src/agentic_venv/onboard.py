@@ -464,6 +464,25 @@ def switch_venv(
         return dst_venv_dir, dst_meta
 
 
+def _is_branch_locked_by_other_worktree(target_wd: Path, branch: str | None) -> bool:
+    if not branch:
+        return False
+    wt_list = _run_git(str(target_wd), "worktree", "list", "--porcelain")
+    if wt_list.returncode != 0:
+        return False
+    target_real = canonical_path(target_wd)
+    cur_wt_path: str | None = None
+    want_ref = f"refs/heads/{branch}"
+    for line in wt_list.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_wt_path = canonical_path(line[len("worktree ") :].strip())
+        elif line.startswith("branch ") and cur_wt_path is not None:
+            ref = line[len("branch ") :].strip()
+            if ref == want_ref and cur_wt_path != target_real:
+                return True
+    return False
+
+
 def _unpack_git_for_target(
     git_dir: Path,
     git_meta: Any,
@@ -476,7 +495,10 @@ def _unpack_git_for_target(
     eff_git_src = git_dir
     if target_wd.is_dir() and git_meta is not None:
         wt_roots = resolve_git_roots(str(target_wd))
-        if wt_roots.is_git and wt_roots.git_dir != wt_roots.common_dir:
+        if wt_roots.is_git and (
+            wt_roots.git_dir != wt_roots.common_dir
+            or _is_branch_locked_by_other_worktree(target_wd, getattr(git_meta, "branch", None))
+        ):
             br_p = _run_git(str(target_wd), "symbolic-ref", "--quiet", "--short", "HEAD")
             cur_wt_br = br_p.stdout.strip() if br_p.returncode == 0 and br_p.stdout.strip() else None
             eff_git_src = ensure_dir_0700(scratch_dir / "_wt_git")

@@ -867,7 +867,7 @@ def test_cli_dry_run_inspect_list_history_and_doctor_json_contracts(
     assert main(["inspect", pid, "--cwd", str(repo), "--json"]) == 0
     insp_port = json.loads(capsys.readouterr().out)
     assert insp_port["manifest"]["port_id"] == pid
-    assert build_parser().prog == "port-session"
+    assert build_parser().prog == "agentic-venv"
 
 
 def test_active_session_blocked_and_allow_active_clamps(
