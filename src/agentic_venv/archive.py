@@ -436,18 +436,28 @@ def write_avenv_archive(
             norm_k = _normalize_archive_path(raw_k)
             if not norm_k:
                 continue
-            if PurePosixPath(norm_k).name in _FORBIDDEN_OAUTH_BASENAMES:
+            bname = PurePosixPath(norm_k).name
+            if bname in _FORBIDDEN_OAUTH_BASENAMES:
                 raise AgenticVenvError(
                     "ERR_FORBIDDEN_CREDENTIAL_FILE",
                     f"Refusing to include credential file '{raw_k}' in .avenv archive.",
                     ExitCode.PREFLIGHT_BLOCKED,
                 )
-            if redact and norm_k.endswith((".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".sh", ".py")):
-                try:
-                    txt = raw_v.decode("utf-8")
-                    raw_v = scrub_text(txt)[0].encode("utf-8")
-                except UnicodeDecodeError:
-                    pass
+            if redact:
+                from agentic_venv.git_ops import _is_dotenv_filename, scrub_dotenv_to_template
+
+                if _is_dotenv_filename(bname):
+                    try:
+                        txt = raw_v.decode("utf-8")
+                        raw_v = scrub_dotenv_to_template(txt)[0].encode("utf-8")
+                    except UnicodeDecodeError:
+                        pass
+                elif norm_k.endswith((".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".sh", ".py")):
+                    try:
+                        txt = raw_v.decode("utf-8")
+                        raw_v = scrub_text(txt)[0].encode("utf-8")
+                    except UnicodeDecodeError:
+                        pass
             clean_embedded[norm_k] = raw_v
 
     member_bytes: dict[str, bytes] = {}
@@ -468,6 +478,16 @@ def write_avenv_archive(
                 or top_seg not in ("skills", "plugins", "hooks")
             ):
                 member_bytes[f"harness/files/{rel_k}"] = payload
+    elif mode == "content" and harness_ir is not None and "session_memory" in eff_parts:
+        sess_mems = [m.model_copy(deep=True) for m in harness_ir.memories if m.scope == "session"]
+        session_only_h = EnvironmentBundle(
+            source_vendor=harness_ir.source_vendor,
+            source_session_id=harness_ir.source_session_id,
+            src_roots=harness_ir.src_roots.model_copy(deep=True),
+            memories=sess_mems,
+        )
+        final_h_ir = _scrub_harness_bundle(session_only_h) if redact else session_only_h
+        member_bytes["harness/harness_ir.json"] = (final_h_ir.model_dump_json(indent=2) + "\n").encode("utf-8")
 
     if mode in ("content", "both"):
         if content_ir is not None:
@@ -624,7 +644,47 @@ def read_avenv_archive(avenv_path: Path, extract_dir: Path) -> LoadedAvenv:
             ExitCode.PREFLIGHT_BLOCKED,
         )
 
-    # All security and digest checks passed — safe to materialize into extract_dir.
+    # Validate JSON schemas, git metadata safety, and nested untracked.tar in memory BEFORE touching extract_dir!
+    from agentic_venv.git_ops import validate_git_bundle_meta_safety, validate_untracked_tar_bytes
+
+    harness_ir: EnvironmentBundle | None = None
+    if "harness/harness_ir.json" in member_bytes:
+        try:
+            harness_ir = EnvironmentBundle.model_validate_json(member_bytes["harness/harness_ir.json"].decode("utf-8"))
+        except Exception as exc:
+            raise AgenticVenvError(
+                "ERR_ARCHIVE_CORRUPT",
+                f"Invalid harness_ir.json in '{avenv_path}': {exc}",
+                ExitCode.PREFLIGHT_BLOCKED,
+            ) from exc
+
+    content_ir: SessionIR | None = None
+    if "content/content_ir.json" in member_bytes:
+        try:
+            content_ir = SessionIR.model_validate_json(member_bytes["content/content_ir.json"].decode("utf-8"))
+        except Exception as exc:
+            raise AgenticVenvError(
+                "ERR_ARCHIVE_CORRUPT",
+                f"Invalid content_ir.json in '{avenv_path}': {exc}",
+                ExitCode.PREFLIGHT_BLOCKED,
+            ) from exc
+
+    git_meta: GitBundleMeta | None = None
+    if "content/git/git_meta.json" in member_bytes:
+        try:
+            git_meta = GitBundleMeta.model_validate_json(member_bytes["content/git/git_meta.json"].decode("utf-8"))
+        except Exception as exc:
+            raise AgenticVenvError(
+                "ERR_ARCHIVE_CORRUPT",
+                f"Invalid git_meta.json in '{avenv_path}': {exc}",
+                ExitCode.PREFLIGHT_BLOCKED,
+            ) from exc
+        validate_git_bundle_meta_safety(git_meta)
+
+    if "content/git/untracked.tar" in member_bytes:
+        validate_untracked_tar_bytes(member_bytes["content/git/untracked.tar"])
+
+    # All security, schema, and digest checks passed — safe to materialize into extract_dir.
     ensure_dir_0700(extract_dir)
     real_ext = Path(canonical_path(extract_dir))
     for norm_name, payload in sorted(member_bytes.items()):
@@ -637,10 +697,6 @@ def read_avenv_archive(avenv_path: Path, extract_dir: Path) -> LoadedAvenv:
             )
         atomic_write_0600(dst, payload)
 
-    harness_ir: EnvironmentBundle | None = None
-    if "harness/harness_ir.json" in member_bytes:
-        harness_ir = EnvironmentBundle.model_validate_json(member_bytes["harness/harness_ir.json"].decode("utf-8"))
-
     embedded_files: dict[str, bytes] = {}
     for norm_name, payload in sorted(member_bytes.items()):
         if norm_name.startswith("harness/files/"):
@@ -648,15 +704,7 @@ def read_avenv_archive(avenv_path: Path, extract_dir: Path) -> LoadedAvenv:
             if rel_key:
                 embedded_files[rel_key] = payload
 
-    content_ir: SessionIR | None = None
-    if "content/content_ir.json" in member_bytes:
-        content_ir = SessionIR.model_validate_json(member_bytes["content/content_ir.json"].decode("utf-8"))
-
-    git_meta: GitBundleMeta | None = None
-    git_dir: Path | None = None
-    if "content/git/git_meta.json" in member_bytes:
-        git_meta = GitBundleMeta.model_validate_json(member_bytes["content/git/git_meta.json"].decode("utf-8"))
-        git_dir = real_ext / "content" / "git"
+    git_dir: Path | None = (real_ext / "content" / "git") if git_meta is not None else None
 
     return LoadedAvenv(
         manifest=manifest,

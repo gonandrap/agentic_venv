@@ -150,6 +150,17 @@ def _is_agy_ephemeral_path(real_path: str) -> bool:
     return False
 
 
+_FORBIDDEN_OAUTH_BASENAMES: frozenset[str] = frozenset(
+    {
+        "auth.json",
+        ".credentials.json",
+        "oauth_creds.json",
+        ".claude.json",
+        "google_accounts.json",
+    }
+)
+
+
 def _normalize_rel_path(rel: str) -> str:
     clean = rel.strip().replace("\\", "/")
     while clean.startswith("./"):
@@ -186,6 +197,8 @@ def _is_excluded_relpath(rel: str, norm_excludes: set[str]) -> bool:
     if not clean:
         return False
     if _is_internal_port_relpath(clean):
+        return True
+    if PurePosixPath(clean).name in _FORBIDDEN_OAUTH_BASENAMES:
         return True
     for ex in norm_excludes:
         if clean == ex or clean.startswith(ex + "/"):
@@ -1369,11 +1382,11 @@ def merge_dotenv_template(template_text: str, existing_env_path: Path | None) ->
 
 
 def _is_dotenv_filename(basename: str) -> bool:
-    if basename == ".env":
-        return True
-    if basename.startswith(".env.") and not basename.endswith((".example", ".sample", ".template")):
-        return True
-    return False
+    if not basename.startswith(".env"):
+        return False
+    if basename.endswith((".example", ".sample", ".template")):
+        return False
+    return True
 
 
 def _resolve_origin_merge_base(wt: str, branch: str | None) -> str | None:
@@ -1412,7 +1425,10 @@ def _resolve_origin_merge_base(wt: str, branch: str | None) -> str | None:
 
 
 def _build_git_exclude_pathspecs(norm_excludes: set[str]) -> list[str]:
-    return [".", *[f":(exclude,literal){ex}" for ex in sorted(norm_excludes)]]
+    specs = [".", *[f":(exclude,literal){ex}" for ex in sorted(norm_excludes)]]
+    for bname in sorted(_FORBIDDEN_OAUTH_BASENAMES):
+        specs.append(f":(exclude,glob)**/{bname}")
+    return specs
 
 
 def pack_git_content(
@@ -1501,8 +1517,25 @@ def pack_git_content(
         )
     atomic_write_0600(out_dir / "unstaged.patch", unstaged_proc.stdout)
 
+    real_wt_root = Path(canonical_path(wt))
     env_template_files: dict[str, str] = {}
     tar_rel_paths: set[str] = set()
+
+    def _safe_regular_source(cand: Path, rel_p: str) -> Path | None:
+        if not os.path.lexists(cand) or (os.path.isdir(cand) and not os.path.islink(cand)):
+            return None
+        try:
+            resolved = Path(canonical_path(cand))
+        except OSError:
+            norm_excludes.add(rel_p)
+            return None
+        if resolved != real_wt_root and real_wt_root not in resolved.parents:
+            norm_excludes.add(rel_p)
+            return None
+        if not resolved.is_file():
+            norm_excludes.add(rel_p)
+            return None
+        return resolved
 
     others_proc = _run_git(wt, "ls-files", "--others", "--exclude-standard", "-z", text=False)
     for rel_b in others_proc.stdout.split(b"\0"):
@@ -1511,12 +1544,13 @@ def pack_git_content(
         rel_posix = _normalize_rel_path(rel_b.decode("utf-8", "surrogateescape"))
         if not rel_posix or _is_excluded_relpath(rel_posix, norm_excludes):
             continue
+        src_resolved = _safe_regular_source(Path(wt) / rel_posix, rel_posix)
+        if src_resolved is None:
+            continue
         bname = PurePosixPath(rel_posix).name
         if _is_dotenv_filename(bname) and redact_secrets:
-            src_env = Path(wt) / rel_posix
-            if src_env.is_file():
-                tpl, _ = scrub_dotenv_to_template(src_env.read_text(encoding="utf-8", errors="replace"))
-                env_template_files[rel_posix] = tpl
+            tpl, _ = scrub_dotenv_to_template(src_resolved.read_text(encoding="utf-8", errors="replace"))
+            env_template_files[rel_posix] = tpl
         else:
             tar_rel_paths.add(rel_posix)
 
@@ -1529,10 +1563,10 @@ def pack_git_content(
             continue
         bname = PurePosixPath(rel_posix).name
         if _is_dotenv_filename(bname):
-            src_env = Path(wt) / rel_posix
-            if src_env.is_file():
+            src_resolved = _safe_regular_source(Path(wt) / rel_posix, rel_posix)
+            if src_resolved is not None:
                 if redact_secrets:
-                    tpl, _ = scrub_dotenv_to_template(src_env.read_text(encoding="utf-8", errors="replace"))
+                    tpl, _ = scrub_dotenv_to_template(src_resolved.read_text(encoding="utf-8", errors="replace"))
                     env_template_files[rel_posix] = tpl
                 else:
                     tar_rel_paths.add(rel_posix)
@@ -1541,27 +1575,21 @@ def pack_git_content(
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
         for rel_posix in sorted(tar_rel_paths):
-            src_p = Path(wt) / rel_posix
-            if not os.path.lexists(src_p) or os.path.isdir(src_p):
+            src_resolved = _safe_regular_source(Path(wt) / rel_posix, rel_posix)
+            if src_resolved is None:
                 continue
-            lst = src_p.lstat()
+            lst = src_resolved.stat()
+            raw_data = src_resolved.read_bytes()
             info = tarfile.TarInfo(name=rel_posix)
+            info.type = tarfile.REGTYPE
+            info.size = len(raw_data)
             info.uid = 0
             info.gid = 0
             info.uname = ""
             info.gname = ""
             info.mtime = 0
-            if stat.S_ISLNK(lst.st_mode):
-                info.type = tarfile.SYMTYPE
-                info.linkname = os.readlink(src_p)
-                info.mode = 0o777
-                tf.addfile(info)
-            elif stat.S_ISREG(lst.st_mode):
-                raw_data = src_p.read_bytes()
-                info.type = tarfile.REGTYPE
-                info.size = len(raw_data)
-                info.mode = 0o755 if (lst.st_mode & stat.S_IXUSR) else 0o644
-                tf.addfile(info, io.BytesIO(raw_data))
+            info.mode = 0o755 if (lst.st_mode & stat.S_IXUSR) else 0o644
+            tf.addfile(info, io.BytesIO(raw_data))
     atomic_write_0600(untracked_tar, buf.getvalue())
 
     porcelain_digest = compute_porcelain_v2_digest(wt, exclude_rel_paths=norm_excludes)
@@ -1579,6 +1607,10 @@ def pack_git_content(
     return meta
 
 
+_ALLOWED_GIT_URL_SCHEMES: frozenset[str] = frozenset({"https", "http", "ssh", "git", "file"})
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+
+
 def _validate_rel_member_name(raw_name: str) -> str:
     if not raw_name or raw_name.startswith(("/", "\\")):
         raise AgenticVenvError(
@@ -1586,55 +1618,185 @@ def _validate_rel_member_name(raw_name: str) -> str:
             f"Unsafe tar member path '{raw_name}'.",
             ExitCode.PREFLIGHT_BLOCKED,
         )
+    parts_native = Path(raw_name).parts
     posix_p = PurePosixPath(raw_name.replace("\\", "/"))
-    if ".." in posix_p.parts or (posix_p.parts and ":" in posix_p.parts[0]):
+    if ".." in parts_native or ".." in posix_p.parts or "\\" in raw_name or (posix_p.parts and ":" in posix_p.parts[0]):
         raise AgenticVenvError(
             "ERR_ARCHIVE_UNSAFE_MEMBER",
             f"Path traversal in tar member '{raw_name}'.",
             ExitCode.PREFLIGHT_BLOCKED,
         )
-    return _normalize_rel_path(raw_name)
+    norm = _normalize_rel_path(raw_name)
+    if norm and PurePosixPath(norm).name in _FORBIDDEN_OAUTH_BASENAMES:
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Forbidden OAuth credential filename in archive: '{raw_name}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    return norm
+
+
+def _validate_git_origin_url(origin_url: str | None) -> None:
+    if origin_url is None:
+        return
+    if (
+        not origin_url
+        or origin_url != origin_url.strip()
+        or origin_url.startswith("-")
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in origin_url)
+    ):
+        raise AgenticVenvError(
+            "ERR_GIT_UNSAFE_ORIGIN",
+            f"Unsafe git origin_url '{origin_url}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    if re.match(r"(?i)^[A-Za-z0-9+.-]+::", origin_url):
+        raise AgenticVenvError(
+            "ERR_GIT_UNSAFE_ORIGIN",
+            f"Disallowed git remote helper protocol in origin_url '{origin_url}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    if "://" in origin_url:
+        scheme = origin_url.split("://", 1)[0].lower()
+        if scheme not in _ALLOWED_GIT_URL_SCHEMES:
+            raise AgenticVenvError(
+                "ERR_GIT_UNSAFE_ORIGIN",
+                f"Disallowed git URL scheme '{scheme}' in '{origin_url}'.",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+
+
+def _validate_git_branch(branch: str | None) -> None:
+    if branch is None:
+        return
+    if (
+        not branch
+        or branch != branch.strip()
+        or branch.startswith("-")
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in branch)
+    ):
+        raise AgenticVenvError(
+            "ERR_GIT_UNSAFE_REF",
+            f"Unsafe git branch name '{branch}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    chk = subprocess.run(
+        ["git", "check-ref-format", "--branch", branch],
+        env=_git_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if chk.returncode != 0:
+        raise AgenticVenvError(
+            "ERR_GIT_UNSAFE_REF",
+            f"Invalid git branch format '{branch}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+
+
+def _validate_git_sha(sha: str | None, field_name: str = "sha") -> None:
+    if sha is None:
+        return
+    if not _HEX_SHA_RE.fullmatch(sha):
+        raise AgenticVenvError(
+            "ERR_GIT_UNSAFE_REF",
+            f"Invalid git commit {field_name}: '{sha}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+
+
+def validate_git_bundle_meta_safety(meta: GitBundleMeta) -> None:
+    """Validate untrusted GitBundleMeta URLs, refs, SHAs, and env_template_files paths."""
+    _validate_git_origin_url(meta.origin_url)
+    _validate_git_branch(meta.branch)
+    _validate_git_sha(meta.head_sha, "head_sha")
+    _validate_git_sha(meta.merge_base_sha, "merge_base_sha")
+    for rel_env in meta.env_template_files:
+        safe_rel = _validate_rel_member_name(rel_env)
+        if not safe_rel:
+            raise AgenticVenvError(
+                "ERR_ARCHIVE_UNSAFE_MEMBER",
+                f"Invalid env_template_files key '{rel_env}'.",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+
+
+def validate_untracked_tar_bytes(raw_tar: bytes) -> None:
+    """Inspect `untracked.tar` bytes in memory, rejecting traversal, symlinks/devices, and OAuth files."""
+    if not raw_tar:
+        return
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as tf:
+            for m in tf.getmembers():
+                rel = _validate_rel_member_name(m.name)
+                if not rel:
+                    continue
+                if not (m.isfile() or m.isdir()):
+                    raise AgenticVenvError(
+                        "ERR_ARCHIVE_UNSAFE_MEMBER",
+                        f"Unsupported tar member type in untracked.tar: '{m.name}'.",
+                        ExitCode.PREFLIGHT_BLOCKED,
+                    )
+    except AgenticVenvError:
+        raise
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_CORRUPT",
+            f"Corrupt untracked.tar: {exc}",
+            ExitCode.PREFLIGHT_BLOCKED,
+        ) from exc
+
+
+def _ensure_safe_target_path(real_root: Path, rel: str, is_dir: bool = False) -> Path:
+    parts = [p for p in rel.split("/") if p]
+    cur = real_root
+    parent_parts = parts if is_dir else parts[:-1]
+    for seg in parent_parts:
+        cur = cur / seg
+        if os.path.islink(cur):
+            raise AgenticVenvError(
+                "ERR_ARCHIVE_UNSAFE_MEMBER",
+                f"Refusing to traverse symlink directory '{cur}'.",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+        cur.mkdir(parents=True, exist_ok=True)
+    parent_real = Path(os.path.realpath(cur))
+    if parent_real != real_root and real_root not in parent_real.parents:
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Target parent '{parent_real}' escapes root '{real_root}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    if is_dir:
+        return cur
+    dst = cur / parts[-1]
+    if os.path.islink(dst):
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Refusing to overwrite symlink '{dst}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    return dst
 
 
 def _extract_untracked_tar_safe(tar_path: Path, target_dir: Path) -> None:
     if not tar_path.is_file() or tar_path.stat().st_size == 0:
         return
+    raw_tar = tar_path.read_bytes()
+    validate_untracked_tar_bytes(raw_tar)
     real_root = Path(canonical_path(target_dir))
-    with tarfile.open(tar_path, mode="r:*") as tf:
-        members = tf.getmembers()
-        for m in members:
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as tf:
+        for m in tf.getmembers():
             rel = _validate_rel_member_name(m.name)
             if not rel:
                 continue
-            if not (m.isfile() or m.isdir() or m.issym()):
-                raise AgenticVenvError(
-                    "ERR_ARCHIVE_UNSAFE_MEMBER",
-                    f"Unsupported tar member type in untracked.tar: '{m.name}'.",
-                    ExitCode.PREFLIGHT_BLOCKED,
-                )
-            if m.issym():
-                if m.linkname.startswith("/") or ".." in PurePosixPath(m.linkname).parts:
-                    raise AgenticVenvError(
-                        "ERR_ARCHIVE_UNSAFE_MEMBER",
-                        f"Unsafe symlink target '{m.linkname}' for '{m.name}'.",
-                        ExitCode.PREFLIGHT_BLOCKED,
-                    )
-        for m in members:
-            rel = _validate_rel_member_name(m.name)
-            if not rel:
-                continue
-            dst = real_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if os.path.lexists(dst):
-                if os.path.isdir(dst) and not os.path.islink(dst):
-                    shutil.rmtree(dst)
-                else:
-                    os.unlink(dst)
             if m.isdir():
-                dst.mkdir(parents=True, exist_ok=True)
-            elif m.issym():
-                os.symlink(m.linkname, dst)
+                _ensure_safe_target_path(real_root, rel, is_dir=True)
             elif m.isfile():
+                dst = _ensure_safe_target_path(real_root, rel, is_dir=False)
+                if os.path.lexists(dst) and os.path.isdir(dst):
+                    shutil.rmtree(dst)
                 fh = tf.extractfile(m)
                 data = fh.read() if fh is not None else b""
                 dst.write_bytes(data)
@@ -1655,8 +1817,23 @@ def unpack_git_content(
             f"Missing git_meta.json in '{git_dir}'.",
             ExitCode.PREFLIGHT_BLOCKED,
         )
-    meta = GitBundleMeta.model_validate_json(meta_file.read_text(encoding="utf-8"))
+    try:
+        meta = GitBundleMeta.model_validate_json(meta_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_CORRUPT",
+            f"Invalid git_meta.json in '{git_dir}': {exc}",
+            ExitCode.PREFLIGHT_BLOCKED,
+        ) from exc
+
+    # Fail-closed validation BEFORE touching/cloning/cleaning target_dir
+    validate_git_bundle_meta_safety(meta)
+    untracked_tar_path = git_dir / "untracked.tar"
+    if untracked_tar_path.is_file() and untracked_tar_path.stat().st_size > 0:
+        validate_untracked_tar_bytes(untracked_tar_path.read_bytes())
+
     bundle_path = git_dir / "unpushed.bundle"
+    git_proto_flags = ["-c", "protocol.file.allow=always", "-c", "protocol.ext.allow=never"]
 
     with tempfile.TemporaryDirectory(prefix="avenv-git-") as tmp_root_s:
         tmp_root = Path(tmp_root_s)
@@ -1665,7 +1842,7 @@ def unpack_git_content(
             for rel_env in meta.env_template_files:
                 safe_rel = _validate_rel_member_name(rel_env)
                 cand_env = target_dir / safe_rel
-                if cand_env.is_file():
+                if cand_env.is_file() and not os.path.islink(cand_env):
                     bak = tmp_root / "saved_env" / safe_rel
                     bak.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(cand_env, bak)
@@ -1676,11 +1853,13 @@ def unpack_git_content(
             if not clone_if_missing:
                 if meta.head_sha is None and not meta.has_bundle and not meta.origin_url:
                     target_dir.mkdir(parents=True, exist_ok=True)
-                    _extract_untracked_tar_safe(git_dir / "untracked.tar", target_dir)
+                    real_t = Path(canonical_path(target_dir))
+                    _extract_untracked_tar_safe(untracked_tar_path, real_t)
                     for rel_env, tpl_text in sorted(meta.env_template_files.items()):
                         safe_rel = _validate_rel_member_name(rel_env)
+                        dst_env = _ensure_safe_target_path(real_t, safe_rel, is_dir=False)
                         merged = merge_dotenv_template(tpl_text, saved_envs.get(safe_rel))
-                        atomic_write_0600(target_dir / safe_rel, merged)
+                        atomic_write_0600(dst_env, merged)
                     return meta
                 raise AgenticVenvError(
                     "ERR_GIT_REPO_MISSING",
@@ -1691,33 +1870,9 @@ def unpack_git_content(
             tmp_clone = tmp_root / "clone"
             cloned_ok = False
             cloned_from_bundle = False
-            if meta.origin_url and not meta.bundle_is_full_clone:
-                cl = subprocess.run(
-                    ["git", "-c", "protocol.file.allow=always", "clone", meta.origin_url, str(tmp_clone)],
-                    env=_git_env(),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                cloned_ok = cl.returncode == 0
-                if not cloned_ok and tmp_clone.exists():
-                    shutil.rmtree(tmp_clone, ignore_errors=True)
-
-            if not cloned_ok and meta.origin_url and meta.bundle_is_full_clone:
-                cl = subprocess.run(
-                    ["git", "-c", "protocol.file.allow=always", "clone", meta.origin_url, str(tmp_clone)],
-                    env=_git_env(),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                cloned_ok = cl.returncode == 0
-                if not cloned_ok and tmp_clone.exists():
-                    shutil.rmtree(tmp_clone, ignore_errors=True)
-
-            if not cloned_ok and meta.has_bundle and bundle_path.is_file():
+            if meta.bundle_is_full_clone and meta.has_bundle and bundle_path.is_file():
                 cl_b = subprocess.run(
-                    ["git", "-c", "protocol.file.allow=always", "clone", str(bundle_path), str(tmp_clone)],
+                    ["git", *git_proto_flags, "clone", "--", str(bundle_path), str(tmp_clone)],
                     env=_git_env(),
                     capture_output=True,
                     text=True,
@@ -1731,16 +1886,45 @@ def unpack_git_content(
                     )
                 cloned_ok = True
                 cloned_from_bundle = True
+            else:
+                if meta.origin_url:
+                    cl = subprocess.run(
+                        ["git", *git_proto_flags, "clone", "--", meta.origin_url, str(tmp_clone)],
+                        env=_git_env(),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    cloned_ok = cl.returncode == 0
+                    if not cloned_ok and tmp_clone.exists():
+                        shutil.rmtree(tmp_clone, ignore_errors=True)
+
+                if not cloned_ok and meta.has_bundle and bundle_path.is_file():
+                    cl_b = subprocess.run(
+                        ["git", *git_proto_flags, "clone", "--", str(bundle_path), str(tmp_clone)],
+                        env=_git_env(),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if cl_b.returncode != 0:
+                        raise AgenticVenvError(
+                            "ERR_GIT_UNPACK_FAILED",
+                            f"Failed cloning git bundle '{bundle_path}': {cl_b.stderr}",
+                            ExitCode.PREFLIGHT_BLOCKED,
+                        )
+                    cloned_ok = True
+                    cloned_from_bundle = True
 
             if not cloned_ok:
                 tmp_clone.mkdir(parents=True, exist_ok=True)
                 init_br = meta.branch or "main"
                 _run_git(tmp_clone, "init", "-b", init_br, check=True)
                 if meta.origin_url:
-                    _run_git(tmp_clone, "remote", "add", "origin", meta.origin_url, check=True)
+                    _run_git(tmp_clone, "remote", "add", "--", "origin", meta.origin_url, check=True)
             elif cloned_from_bundle:
                 if meta.origin_url:
-                    _run_git(tmp_clone, "remote", "set-url", "origin", meta.origin_url)
+                    _run_git(tmp_clone, "remote", "set-url", "--", "origin", meta.origin_url, check=True)
                 else:
                     _run_git(tmp_clone, "remote", "remove", "origin")
 
@@ -1755,7 +1939,7 @@ def unpack_git_content(
             has_head = _run_git(real_target, "cat-file", "-e", f"{meta.head_sha}^{{commit}}")
             if has_head.returncode != 0 and meta.has_bundle and bundle_path.is_file():
                 subprocess.run(
-                    ["git", "-C", real_target, "-c", "protocol.file.allow=always", "fetch", str(bundle_path), "HEAD"],
+                    ["git", "-C", real_target, *git_proto_flags, "fetch", "--", str(bundle_path), "HEAD"],
                     env=_git_env(),
                     capture_output=True,
                     text=True,
@@ -1764,7 +1948,7 @@ def unpack_git_content(
             has_head = _run_git(real_target, "cat-file", "-e", f"{meta.head_sha}^{{commit}}")
             if has_head.returncode != 0 and meta.origin_url:
                 subprocess.run(
-                    ["git", "-C", real_target, "-c", "protocol.file.allow=always", "fetch", "origin"],
+                    ["git", "-C", real_target, *git_proto_flags, "fetch", "--", "origin"],
                     env=_git_env(),
                     capture_output=True,
                     text=True,
@@ -1772,7 +1956,7 @@ def unpack_git_content(
                 )
                 if meta.has_bundle and bundle_path.is_file():
                     subprocess.run(
-                        ["git", "-C", real_target, "-c", "protocol.file.allow=always", "fetch", str(bundle_path), "HEAD"],
+                        ["git", "-C", real_target, *git_proto_flags, "fetch", "--", str(bundle_path), "HEAD"],
                         env=_git_env(),
                         capture_output=True,
                         text=True,
@@ -1794,7 +1978,7 @@ def unpack_git_content(
         _run_git(
             real_target, "clean", "-fd",
             "-e", ".agentic_venv", "-e", ".port_session", "-e", ".worktrees", "-e", ".superpowers",
-            "-e", ".env", "-e", ".env.*",
+            "-e", ".env*",
         )
 
         diff_base = "HEAD" if meta.head_sha else EMPTY_TREE_SHA
@@ -1828,11 +2012,13 @@ def unpack_git_content(
                     ExitCode.PREFLIGHT_BLOCKED,
                 )
 
-        _extract_untracked_tar_safe(git_dir / "untracked.tar", Path(real_target))
+        real_target_path = Path(real_target)
+        _extract_untracked_tar_safe(untracked_tar_path, real_target_path)
 
         for rel_env, tpl_text in sorted(meta.env_template_files.items()):
             safe_rel = _validate_rel_member_name(rel_env)
+            dst_env = _ensure_safe_target_path(real_target_path, safe_rel, is_dir=False)
             merged = merge_dotenv_template(tpl_text, saved_envs.get(safe_rel) if preserve_existing_env_secrets else None)
-            atomic_write_0600(Path(real_target) / safe_rel, merged)
+            atomic_write_0600(dst_env, merged)
 
     return meta

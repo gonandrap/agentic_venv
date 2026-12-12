@@ -7,6 +7,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from agentic_venv.models import (
     AgenticVenvError,
     EnvironmentBundle,
     ExitCode,
+    GitBundleMeta,
     GitRoots,
     HookItem,
     IRAssistantStep,
@@ -707,3 +709,273 @@ def test_origin_synced_no_bundle_offline_fallback_and_hardlink_block(tmp_path: P
     unpack_git_content(p_off, dst_off, clone_if_missing=True)
     assert (dst_off / "code.py").read_text(encoding="utf-8") == "ok = True\n"
     assert git_run(dst_off, "remote", "get-url", "origin") == str(tmp_path / "unreachable_origin.git")
+
+
+def _build_valid_digest_avenv(out_path: Path, members: dict[str, bytes], manifest_extra: dict[str, object] | None = None) -> None:
+    from agentic_venv.archive import _compute_bundle_sha256
+
+    manifest_dict: dict[str, object] = {
+        "schema_version": 1,
+        "mode": "both",
+        "source_vendor": "claude",
+        "source_venv_name": "",
+        "exported_at": "2026-12-12T12:00:00Z",
+        "bundle_sha256": "0" * 64,
+        "parts_included": ["rules", "worktree"],
+        "required_binaries": [],
+        "required_env_vars": [],
+        "inactive_items": [],
+        "lineage": [],
+        "counts": {},
+    }
+    if manifest_extra:
+        manifest_dict.update(manifest_extra)
+    sha = _compute_bundle_sha256(members, manifest_dict)
+    manifest_dict["bundle_sha256"] = sha
+    all_members = dict(members)
+    all_members["manifest.json"] = (json.dumps(manifest_dict, indent=2) + "\n").encode("utf-8")
+    entries: list[tuple[tarfile.TarInfo, bytes | None]] = []
+    for name in sorted(all_members):
+        ti = tarfile.TarInfo(name)
+        ti.type = tarfile.REGTYPE
+        entries.append((ti, all_members[name]))
+    _write_crafted_tar_gz(out_path, entries)
+
+
+def test_round1_git_url_branch_injection_and_bundle_first_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Malicious origin_url (`-o...`, `ext::...`, `fd::...`) and branch (`--orphan`, `bad..ref`) rejected
+    for bad_url in ("--upload-pack=touch /tmp/pwn", "ext::sh -c id", "fd::1", "https://example.com/a b.git"):
+        gd = tmp_path / f"bad_url_{ abs(hash(bad_url)) }"
+        gd.mkdir(parents=True, exist_ok=True)
+        meta_bytes = json.dumps({"origin_url": bad_url, "branch": "main"}).encode("utf-8")
+        (gd / "git_meta.json").write_bytes(meta_bytes)
+        tgt = tmp_path / f"tgt_{ abs(hash(bad_url)) }"
+        with pytest.raises(AgenticVenvError) as exc_u:
+            unpack_git_content(gd, tgt, clone_if_missing=True)
+        assert exc_u.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+        assert not tgt.exists()
+
+        av_p = tmp_path / f"av_{ abs(hash(bad_url)) }.avenv"
+        _build_valid_digest_avenv(av_p, {"content/git/git_meta.json": meta_bytes})
+        ext_d = tmp_path / f"ext_{ abs(hash(bad_url)) }"
+        with pytest.raises(AgenticVenvError):
+            read_avenv_archive(av_p, ext_d)
+        assert not ext_d.exists()
+
+    for bad_branch in ("--orphan", "-f", "bad..branch", "refs/heads/ spaces"):
+        gd_b = tmp_path / f"bad_br_{ abs(hash(bad_branch)) }"
+        gd_b.mkdir(parents=True, exist_ok=True)
+        (gd_b / "git_meta.json").write_text(json.dumps({"branch": bad_branch}), encoding="utf-8")
+        tgt_b = tmp_path / f"tgt_br_{ abs(hash(bad_branch)) }"
+        with pytest.raises(AgenticVenvError) as exc_b:
+            unpack_git_content(gd_b, tgt_b, clone_if_missing=True)
+        assert exc_b.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+        assert not tgt_b.exists()
+
+    # 2. bundle_is_full_clone=True clones from unpushed.bundle FIRST without trying origin_url
+    src = tmp_path / "full_bundle_src"
+    src.mkdir()
+    git_run(src, "init", "-b", "main")
+    remote_url = "https://127.0.0.1:9/never-contacted.git"
+    git_run(src, "remote", "add", "origin", remote_url)
+    (src / "a.txt").write_text("bundle-first\n", encoding="utf-8")
+    git_run(src, "add", "a.txt")
+    git_run(src, "commit", "-m", "c1")
+
+    pack_d = tmp_path / "full_bundle_pack"
+    meta_fb = pack_git_content(str(src), pack_d)
+    assert meta_fb.bundle_is_full_clone is True
+
+    import subprocess as sp_mod
+
+    real_run = sp_mod.run
+    clone_targets: list[list[str]] = []
+
+    def _spy_run(cmd: list[str], *args: object, **kwargs: object) -> object:
+        if isinstance(cmd, list) and "clone" in cmd:
+            clone_targets.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sp_mod, "run", _spy_run)
+    dst_fb = tmp_path / "full_bundle_dst"
+    unpack_git_content(pack_d, dst_fb, clone_if_missing=True)
+    assert len(clone_targets) == 1
+    assert remote_url not in clone_targets[0]
+    assert str(pack_d / "unpushed.bundle") in clone_targets[0]
+    assert git_run(dst_fb, "remote", "get-url", "origin") == remote_url
+
+
+def test_round1_dotenv_envrc_oauth_nested_tar_symlink_and_content_session_memory(tmp_path: Path) -> None:
+    # 1. Embedded .env* / .envrc scrubbed via scrub_dotenv_to_template; OAuth excluded from pack_git_content
+    h = _build_sample_harness(tmp_path / "r1_ws")
+    h.memories.append(
+        MemoryItem(
+            logical_name="session_notes.md",
+            content="Learned endpoint /v2/items",
+            sha256="sm" * 32,
+            kind="topic",
+            scope="session",
+        )
+    )
+    av_emb = tmp_path / "emb_dotenv.avenv"
+    write_avenv_archive(
+        av_emb,
+        mode="harness",
+        parts=set(HARNESS_PARTS),
+        source_vendor="claude",
+        harness_ir=h,
+        embedded_files={"skills/tdd-helper/.envrc": b"export API_SECRET=shortsecret\nPORT=3000\n"},
+        redact=True,
+    )
+    loaded_emb = read_avenv_archive(av_emb, tmp_path / "ext_emb")
+    emb_envrc = loaded_emb.embedded_files["skills/tdd-helper/.envrc"].decode("utf-8")
+    assert "API_SECRET=<SET_ME>" in emb_envrc
+    assert "shortsecret" not in emb_envrc
+    assert "PORT=3000" in emb_envrc
+
+    # 2. mode="content" preserves MemoryItem(scope="session") while dropping non-session harness items
+    c = _build_sample_content(tmp_path / "r1_ws")
+    av_content = tmp_path / "content_mem.avenv"
+    write_avenv_archive(
+        av_content,
+        mode="content",
+        parts=set(CONTENT_PARTS),
+        source_vendor="claude",
+        harness_ir=h,
+        content_ir=c,
+    )
+    loaded_c = read_avenv_archive(av_content, tmp_path / "ext_c_mem")
+    assert loaded_c.harness_ir is not None
+    assert [m.logical_name for m in loaded_c.harness_ir.memories] == ["session_notes.md"]
+    assert loaded_c.harness_ir.rules == []
+    assert loaded_c.harness_ir.skills == []
+    assert loaded_c.harness_ir.mcp_servers == []
+
+    # 3. pack_git_content scrubs .envrc/.env_local, excludes OAuth credential files, and handles intra-repo symlinks
+    repo = tmp_path / "oauth_envrc_repo"
+    repo.mkdir()
+    git_run(repo, "init", "-b", "main")
+    (repo / "base.txt").write_text("ok\n", encoding="utf-8")
+    git_run(repo, "add", "base.txt")
+    git_run(repo, "commit", "-m", "init")
+
+    (repo / ".envrc").write_text("export GITHUB_TOKEN=short_tok_123\n", encoding="utf-8")
+    (repo / ".env_local").write_text("DB_PASSWORD=my_db_pw\n", encoding="utf-8")
+    (repo / "auth.json").write_text('{"access_token":"secret"}', encoding="utf-8")
+    (repo / ".claude.json").write_text('{"oauthAccount":{}}', encoding="utf-8")
+    git_run(repo, "add", "-f", "auth.json")
+    os.symlink("base.txt", repo / "intra_link.txt")
+    os.symlink("/etc/hosts", repo / "escaping_link.txt")
+
+    gp = tmp_path / "gp_oauth"
+    gm = pack_git_content(str(repo), gp, redact_secrets=True)
+    assert ".envrc" in gm.env_template_files
+    assert "GITHUB_TOKEN=<SET_ME>" in gm.env_template_files[".envrc"]
+    assert ".env_local" in gm.env_template_files
+    assert "DB_PASSWORD=<SET_ME>" in gm.env_template_files[".env_local"]
+    assert b"auth.json" not in (gp / "staged.patch").read_bytes()
+    with tarfile.open(gp / "untracked.tar", mode="r:*") as ut:
+        ut_members = ut.getmembers()
+    assert all(not m.issym() for m in ut_members)
+    ut_names = [m.name for m in ut_members]
+    assert "auth.json" not in ut_names
+    assert ".claude.json" not in ut_names
+    assert "escaping_link.txt" not in ut_names
+
+    dst_repo = tmp_path / "dst_oauth_repo"
+    dst_repo.mkdir()
+    (dst_repo / ".envrc").write_text("export GITHUB_TOKEN=preserved_b_tok\n", encoding="utf-8")
+    unpack_git_content(gp, dst_repo, clone_if_missing=True, preserve_existing_env_secrets=True)
+    assert "GITHUB_TOKEN=preserved_b_tok" in (dst_repo / ".envrc").read_text(encoding="utf-8")
+    assert not (dst_repo / "auth.json").exists()
+    assert compute_porcelain_v2_digest(str(dst_repo)) == gm.porcelain_v2_digest
+
+    # 4. Nested untracked.tar unsafe member / OAuth file / corrupt JSON / bad env_template_files rejected BEFORE extract_dir
+    corrupt_ir_av = tmp_path / "corrupt_ir.avenv"
+    _build_valid_digest_avenv(corrupt_ir_av, {"harness/harness_ir.json": b"{not-valid-json"})
+    corrupt_ext = tmp_path / "ext_corrupt_ir"
+    with pytest.raises(AgenticVenvError):
+        read_avenv_archive(corrupt_ir_av, corrupt_ext)
+    assert not corrupt_ext.exists()
+
+    bad_env_key_av = tmp_path / "bad_env_key.avenv"
+    _build_valid_digest_avenv(
+        bad_env_key_av,
+        {"content/git/git_meta.json": GitBundleMeta(env_template_files={"../escape.env": "A=1"}).model_dump_json().encode("utf-8")},
+    )
+    bad_env_ext = tmp_path / "ext_bad_env_key"
+    with pytest.raises(AgenticVenvError) as exc_bek:
+        read_avenv_archive(bad_env_key_av, bad_env_ext)
+    assert exc_bek.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
+    assert not bad_env_ext.exists()
+
+    symlink_ut = tarfile.TarInfo("sym_in_ut")
+    symlink_ut.type = tarfile.SYMTYPE
+    symlink_ut.linkname = "base.txt"
+    for bad_ut_info in (
+        tarfile.TarInfo("../escape.txt"),
+        tarfile.TarInfo("auth.json"),
+        symlink_ut,
+    ):
+        ut_buf = io.BytesIO()
+        with tarfile.open(fileobj=ut_buf, mode="w") as utf:
+            if bad_ut_info.isfile():
+                bad_ut_info.size = 3
+                utf.addfile(bad_ut_info, io.BytesIO(b"bad"))
+            else:
+                utf.addfile(bad_ut_info)
+        nested_av = tmp_path / f"nested_{bad_ut_info.name.replace('/', '_')}.avenv"
+        _build_valid_digest_avenv(
+            nested_av,
+            {
+                "content/git/git_meta.json": GitBundleMeta().model_dump_json().encode("utf-8"),
+                "content/git/untracked.tar": ut_buf.getvalue(),
+            },
+        )
+        nested_ext = tmp_path / f"ext_nested_{bad_ut_info.name.replace('/', '_')}"
+        with pytest.raises(AgenticVenvError) as exc_n:
+            read_avenv_archive(nested_av, nested_ext)
+        assert exc_n.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
+        assert not nested_ext.exists()
+
+    # 5. Symlink-parent escape in target_dir blocked during unpack_git_content
+    outside_dir = tmp_path / "outside_victim"
+    outside_dir.mkdir()
+    sym_target = tmp_path / "sym_parent_repo"
+    sym_target.mkdir()
+    git_run(sym_target, "init", "-b", "main")
+    (sym_target / "f.txt").write_text("1\n", encoding="utf-8")
+    git_run(sym_target, "add", "f.txt")
+    git_run(sym_target, "commit", "-m", "c1")
+    head_sym = git_run(sym_target, "rev-parse", "HEAD")
+
+    # Stage a tracked symlink directory `sub -> outside_dir` in staged.patch, then try writing `sub/pwn.txt`
+    escape_pack = tmp_path / "escape_pack"
+    escape_pack.mkdir()
+    os.symlink(outside_dir, sym_target / "sub")
+    git_run(sym_target, "add", "sub")
+    staged_sym = subprocess.run(
+        ["git", "-C", str(sym_target), "diff", "--cached", "--binary", "HEAD"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    git_run(sym_target, "reset", "--hard", "HEAD")
+
+    ut_sub_buf = io.BytesIO()
+    with tarfile.open(fileobj=ut_sub_buf, mode="w") as utf:
+        ti = tarfile.TarInfo("sub/pwn.txt")
+        ti.size = 5
+        utf.addfile(ti, io.BytesIO(b"pwned"))
+    (escape_pack / "git_meta.json").write_text(
+        GitBundleMeta(branch="main", head_sha=head_sym).model_dump_json(), encoding="utf-8"
+    )
+    (escape_pack / "staged.patch").write_bytes(staged_sym)
+    (escape_pack / "unstaged.patch").write_bytes(b"")
+    (escape_pack / "untracked.tar").write_bytes(ut_sub_buf.getvalue())
+
+    with pytest.raises(AgenticVenvError) as exc_sp:
+        unpack_git_content(escape_pack, sym_target)
+    assert exc_sp.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
+    assert not (outside_dir / "pwn.txt").exists()
