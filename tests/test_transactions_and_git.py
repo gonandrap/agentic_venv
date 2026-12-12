@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -723,9 +724,20 @@ def _make_journal(
 def test_transactions_acyclic_import_and_archive_0700_0600_modes(
     tmp_path: Path, hermetic_env: dict[str, Path]
 ) -> None:
-    # Verify transactions.py never imported concrete adapters at runtime
-    for mod_name in ("port_session.adapters.claude", "port_session.adapters.codex", "port_session.adapters.agy"):
-        assert mod_name not in sys.modules
+    # Verify transactions.py never imports concrete adapters at runtime (in a clean interpreter)
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, port_session.transactions; "
+            "assert not any(m in sys.modules for m in ("
+            "'port_session.adapters.claude', 'port_session.adapters.codex', 'port_session.adapters.agy'))",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
 
     archive_base = hermetic_env["port_home"]
     ids = _make_ids()
