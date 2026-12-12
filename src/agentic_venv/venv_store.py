@@ -1317,11 +1317,14 @@ class VenvStore:
                         raw_bundle, _ = _get_adapter(src_v).read_environment(dummy_ir, ext_roots, read_opts)
             else:
                 raw_bundle, _ = _get_adapter(src_v).read_environment(dummy_ir, ext_roots, read_opts)
-                if src_v == "claude" and not want_user:
-                    ws_s1 = Path(ext_roots.worktree_root) / ".claude" / "settings.json"
-                    ws_s2 = Path(ext_roots.worktree_root) / ".claude" / "settings.local.json"
-                    if not ws_s1.is_file() and not ws_s2.is_file():
+                if not want_user:
+                    if src_v == "agy":
                         raw_bundle.permissions = PermissionProfile()
+                    elif src_v == "claude":
+                        ws_s1 = Path(ext_roots.worktree_root) / ".claude" / "settings.json"
+                        ws_s2 = Path(ext_roots.worktree_root) / ".claude" / "settings.local.json"
+                        if not ws_s1.is_file() and not ws_s2.is_file():
+                            raw_bundle.permissions = PermissionProfile()
 
             harness_ir = filter_environment_bundle(
                 raw_bundle, eff_parts, scope=eff_scope, user_parts=include_user_parts
@@ -1741,7 +1744,7 @@ class VenvStore:
                 child_env["CLAUDE_CODE_TMPDIR"] = str(ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp"))
                 argv = ["claude"]
                 if scope_mode in ("empty", "user"):
-                    argv.append("--bare")
+                    argv.extend(["--setting-sources", "user,local"])
                 assert meta.pinned_session_id is not None
                 if self._has_claude_ledger(venv_dir, meta.pinned_session_id):
                     res_arg = str(st_meta.get("claude_resume_arg") or meta.pinned_session_id)
@@ -1762,13 +1765,29 @@ class VenvStore:
                 has_rollout = self._has_codex_rollout(venv_dir, meta.pinned_session_id)
                 is_exec = headless_prompt is not None or ("exec" in extra)
                 if is_exec:
-                    argv = ["codex", "-C", meta.workdir_realpath, *cli_flags]
+                    exec_flags: list[str] = []
+                    idx_cf = 0
+                    while idx_cf < len(cli_flags):
+                        tok_cf = cli_flags[idx_cf]
+                        if tok_cf in ("-a", "--ask-for-approval") and idx_cf + 1 < len(cli_flags):
+                            exec_flags.extend(["-c", f'approval_policy="{cli_flags[idx_cf + 1]}"'])
+                            idx_cf += 2
+                        elif tok_cf.startswith("--ask-for-approval="):
+                            ap_val = tok_cf.split("=", 1)[1]
+                            exec_flags.extend(["-c", f'approval_policy="{ap_val}"'])
+                            idx_cf += 1
+                        else:
+                            exec_flags.append(tok_cf)
+                            idx_cf += 1
+                    argv = ["codex", "exec", "-C", meta.workdir_realpath, *exec_flags, "--trust"]
                     if headless_prompt is not None:
                         if has_rollout and meta.pinned_session_id:
-                            argv.extend(["exec", "resume", meta.pinned_session_id, headless_prompt])
-                        else:
-                            argv.extend(["exec", headless_prompt])
-                    argv.extend(extra)
+                            argv.extend(["resume", meta.pinned_session_id])
+                        argv.append(headless_prompt)
+                        argv.extend(extra)
+                    else:
+                        ex_pos = extra.index("exec")
+                        argv.extend([*extra[:ex_pos], *extra[ex_pos + 1 :]])
                 else:
                     argv = ["codex", "--no-daemon", "-C", meta.workdir_realpath, *cli_flags]
                     if has_rollout and meta.pinned_session_id:
@@ -1777,24 +1796,26 @@ class VenvStore:
                 env_patch = {"CODEX_HOME": child_env["CODEX_HOME"]}
 
             else:  # meta.vendor == "agy"
-                argv = ["agy"]
+                cap_in_wd = Path(meta.workdir_realpath) / ".agentic_venv" / "capsule.md"
+                argv = ["agy", *cli_flags]
                 if meta.pinned_session_id:
                     argv.extend(["--resume", meta.pinned_session_id])
-                    if headless_prompt is not None:
-                        argv.extend(["-p", headless_prompt])
-                elif headless_prompt is not None:
-                    argv.extend(["-p", headless_prompt])
+                if headless_prompt is not None:
+                    eff_prompt = (
+                        f"Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\n{headless_prompt}"
+                        if (not meta.pinned_session_id and cap_in_wd.is_file())
+                        else headless_prompt
+                    )
+                    argv.extend(["-p", eff_prompt, *extra])
                 else:
-                    cap_in_wd = Path(meta.workdir_realpath) / ".agentic_venv" / "capsule.md"
-                    if cap_in_wd.is_file():
+                    if not meta.pinned_session_id and cap_in_wd.is_file():
                         argv.extend(
                             [
                                 "-i",
                                 "Read .agentic_venv/capsule.md to restore session context, verify active tasks and git state, and continue.",
                             ]
                         )
-                argv.extend(cli_flags)
-                argv.extend(extra)
+                    argv.extend(extra)
                 env_patch = {}
 
             with _temp_environ(env_patch):
@@ -1868,6 +1889,10 @@ class VenvStore:
                 else:
                     native_offset = int(st_meta.get("native_injected_turns", ancestor_count))
                 delta_turns = [t.model_copy(deep=True) for t in live_ir.turns[native_offset:]]
+                if meta.vendor == "agy" and delta_turns:
+                    cap_prefix = "Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\n"
+                    if delta_turns[0].user_text.startswith(cap_prefix):
+                        delta_turns[0].user_text = delta_turns[0].user_text[len(cap_prefix) :]
 
                 combined_turns: list[IRTurn] = [
                     t.model_copy(deep=True, update={"turn_index": idx})

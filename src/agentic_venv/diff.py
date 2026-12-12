@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 from typing import Any
 
@@ -99,26 +99,83 @@ def _plugins_map(h: EnvironmentBundle | None, embedded: dict[str, bytes]) -> dic
         return {}
     out: dict[str, Any] = {}
     for p in h.plugins:
+        ser_skills = tuple(
+            (
+                s.name,
+                s.body_markdown,
+                s.description,
+                s.sha256,
+                s.scope,
+                s.disable_model_invocation,
+                s.user_invocable,
+            )
+            for s in p.skills
+        )
+        ser_hooks = tuple(
+            (
+                hk.event,
+                hk.matcher,
+                hk.handler_type,
+                hk.command,
+                hk.prompt,
+                hk.url,
+                tuple(sorted(hk.headers.items())),
+                tuple(hk.allowed_env_vars),
+                hk.timeout_sec,
+                hk.on_failure,
+                hk.sha256,
+            )
+            for hk in p.hooks
+        )
+        ser_mcp = tuple(
+            (
+                m.name,
+                m.scope,
+                m.transport,
+                m.command,
+                tuple(m.args),
+                m.url,
+                tuple(sorted(m.env.items())),
+                tuple(m.env_vars_passthrough),
+                tuple(sorted(m.headers.items())),
+                m.bearer_token_env_var,
+            )
+            for m in p.mcp_servers
+        )
         out[p.name] = (
             p.rules_markdown,
             p.sha256,
             p.scope,
-            len(p.skills),
-            len(p.hooks),
-            len(p.mcp_servers),
+            ser_skills,
+            ser_hooks,
+            ser_mcp,
             _embedded_prefix_digest(embedded, f"plugins/{p.name}"),
         )
     return out
 
 
-def _hooks_map(h: EnvironmentBundle | None) -> dict[str, Any]:
+def _hooks_map(h: EnvironmentBundle | None, embedded: dict[str, bytes] | None = None) -> dict[str, Any]:
+    emb = embedded or {}
+    hook_emb_digests = {
+        k: hashlib.sha256(emb[k]).hexdigest()
+        for k in sorted(emb)
+        if k == "hooks" or k.startswith("hooks/")
+    }
     if h is None:
-        return {}
+        return dict(hook_emb_digests)
     out: dict[str, Any] = {}
+    matched_emb_keys: set[str] = set()
     for idx, hk in enumerate(h.hooks):
         target_id = hk.command or hk.url or hk.prompt[:48] or str(idx)
         base_k = f"{hk.event}[{hk.matcher or '*'}]:{hk.handler_type}:{target_id}"
         k = base_k if base_k not in out else f"{base_k}#{idx}"
+        cmd_emb: list[tuple[str, str]] = []
+        if hk.command:
+            for ek, edig in hook_emb_digests.items():
+                rel = ek[len("hooks/") :] if ek.startswith("hooks/") else ek
+                if rel and (rel in hk.command or PurePosixPath(rel).name in hk.command):
+                    cmd_emb.append((ek, edig))
+                    matched_emb_keys.add(ek)
         out[k] = (
             hk.command,
             hk.prompt,
@@ -128,7 +185,11 @@ def _hooks_map(h: EnvironmentBundle | None) -> dict[str, Any]:
             hk.timeout_sec,
             hk.on_failure,
             hk.sha256,
+            tuple(cmd_emb),
         )
+    for ek, edig in hook_emb_digests.items():
+        if ek not in matched_emb_keys:
+            out[ek] = edig
     return out
 
 
@@ -298,7 +359,10 @@ def diff_snapshots(
                 _plugins_map(a.harness_ir, a.embedded_files),
                 _plugins_map(b.harness_ir, b.embedded_files),
             ),
-            "hooks": _map_diff(_hooks_map(a.harness_ir), _hooks_map(b.harness_ir)),
+            "hooks": _map_diff(
+                _hooks_map(a.harness_ir, a.embedded_files),
+                _hooks_map(b.harness_ir, b.embedded_files),
+            ),
             "mcp_servers": _map_diff(_mcp_map(a.harness_ir), _mcp_map(b.harness_ir)),
             "permissions": _permissions_diff(a.harness_ir, b.harness_ir),
             "memories": _map_diff(_memories_map(a.harness_ir), _memories_map(b.harness_ir)),

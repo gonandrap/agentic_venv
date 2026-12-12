@@ -25,6 +25,7 @@ from agentic_venv.models import (
     DispositionMode,
     EnvironmentBundle,
     ExitCode,
+    PermissionProfile,
     PortOptions,
     PortResult,
     PortSessionError,
@@ -552,6 +553,14 @@ def _export_direct(
                 raw_bundle, _ = adapter.read_environment(base_ir, ext_roots, read_opts)
     else:
         raw_bundle, _ = adapter.read_environment(base_ir, ext_roots, read_opts)
+        if not want_user:
+            if src_v == "agy":
+                raw_bundle.permissions = PermissionProfile()
+            elif src_v == "claude":
+                ws_s1 = Path(ext_roots.worktree_root) / ".claude" / "settings.json"
+                ws_s2 = Path(ext_roots.worktree_root) / ".claude" / "settings.local.json"
+                if not ws_s1.is_file() and not ws_s2.is_file():
+                    raw_bundle.permissions = PermissionProfile()
 
     if src_v == "claude" and want_user and "mcp" in usr_parts:
         cl_cfg = Path(os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or (Path.home() / ".claude"))
@@ -839,6 +848,31 @@ def _handle_adopt(ns: argparse.Namespace, store: VenvStore) -> int:
     return int(ExitCode.SUCCESS)
 
 
+_RUN_VALUE_FLAGS = frozenset({"--headless", "-p", "--prefix", "--cwd", "--workdir"})
+
+
+def _split_run_passthrough(args_list: list[str]) -> tuple[list[str], list[str]]:
+    """Split `run` args only on a standalone `--` delimiter, skipping option-value pairs."""
+    kept: list[str] = [args_list[0]]
+    idx = 1
+    while idx < len(args_list):
+        tok = args_list[idx]
+        if tok == "--":
+            return kept, args_list[idx + 1 :]
+        if tok in _RUN_VALUE_FLAGS and idx + 1 < len(args_list):
+            val = args_list[idx + 1]
+            if val == "--":
+                # Rewrite `--flag --` as `--flag=--` so stdlib argparse does not strip `--` as end-of-options
+                kept.append(f"{tok}=--")
+            else:
+                kept.extend([tok, val])
+            idx += 2
+        else:
+            kept.append(tok)
+            idx += 1
+    return kept, []
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint mapping all subcommands & errors onto standardized exit codes 0 | 1 | 2 | 3."""
     raw_args = list(sys.argv[1:] if argv is None else argv)
@@ -849,10 +883,8 @@ def main(argv: list[str] | None = None) -> int:
         args_list = raw_args
 
     extra_vendor_args: list[str] = []
-    if args_list and args_list[0] == "run" and "--" in args_list:
-        sep_idx = args_list.index("--")
-        extra_vendor_args = args_list[sep_idx + 1 :]
-        args_list = args_list[:sep_idx]
+    if args_list and args_list[0] == "run":
+        args_list, extra_vendor_args = _split_run_passthrough(args_list)
 
     wants_json = "--json" in args_list
     parser = build_parser()

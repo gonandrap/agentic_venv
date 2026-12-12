@@ -447,17 +447,11 @@ def write_avenv_archive(
                 from agentic_venv.git_ops import _is_dotenv_filename, scrub_dotenv_to_template
 
                 if _is_dotenv_filename(bname):
-                    try:
-                        txt = raw_v.decode("utf-8")
-                        raw_v = scrub_dotenv_to_template(txt)[0].encode("utf-8")
-                    except UnicodeDecodeError:
-                        pass
+                    txt = raw_v.decode("utf-8", errors="replace")
+                    raw_v = scrub_text(scrub_dotenv_to_template(txt)[0])[0].encode("utf-8")
                 elif norm_k.endswith((".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".sh", ".py")):
-                    try:
-                        txt = raw_v.decode("utf-8")
-                        raw_v = scrub_text(txt)[0].encode("utf-8")
-                    except UnicodeDecodeError:
-                        pass
+                    txt = raw_v.decode("utf-8", errors="replace")
+                    raw_v = scrub_text(txt)[0].encode("utf-8")
             clean_embedded[norm_k] = raw_v
 
     member_bytes: dict[str, bytes] = {}
@@ -556,7 +550,7 @@ def write_avenv_archive(
 
     raw_buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw_buf, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for m_name in sorted(member_bytes):
                 data = member_bytes[m_name]
                 info = tarfile.TarInfo(name=m_name)

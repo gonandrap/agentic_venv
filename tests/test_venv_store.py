@@ -811,7 +811,7 @@ def test_strict_isolation_auth_bridges_and_launch_flags(
     assert called is False
     assert store.load_venv("strict-agy")[1].overlay_mounted is False
 
-    # 2. Claude auth bridge: oauthAccount + .credentials.json symlink WITHOUT copying mcpServers; --bare on empty/user
+    # 2. Claude auth bridge: oauthAccount + .credentials.json symlink WITHOUT copying mcpServers; --setting-sources user,local on empty/user
     (home / ".claude.json").write_text(
         json.dumps(
             {
@@ -832,7 +832,9 @@ def test_strict_isolation_auth_bridges_and_launch_flags(
         return 0
 
     assert store.run_venv("auth-claude", extra_args=["--verbose"], runner_fn=_cl_runner) == 0
-    assert "--bare" in cl_captured["argv"]
+    assert "--bare" not in cl_captured["argv"]
+    ss_idx = cl_captured["argv"].index("--setting-sources")
+    assert cl_captured["argv"][ss_idx + 1] == "user,local"
     assert "--session-id" in cl_captured["argv"]
     assert "--verbose" in cl_captured["argv"]
     assert cl_captured["env"]["HOME"] == str(home)
@@ -1040,3 +1042,97 @@ def test_review_round1_agy_perm_paths_and_global_subagent_memory_add_dir(
         assert (add_dir_val / "notes.md").read_text(encoding="utf-8") == "Global subagent persistent notes\n"
         if target_v == "codex" and "resume" in captured_argv:
             assert add_idx < captured_argv.index("resume")
+
+
+def test_final_review_scope_project_no_user_perm_bleed_and_live_cli_flags(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    claude_dir = hermetic_env["claude_dir"]
+    gemini_dir = hermetic_env["gemini_dir"]
+    repo = _init_git_repo(tmp_path / "fr_repo")
+    store = VenvStore(home=tmp_path / "fr_store")
+
+    # 1. Host user permissions in ~/.gemini/antigravity-cli/settings.json and ~/.claude/settings.json
+    # must NOT bleed when creating scope="project" venvs!
+    ag_app = gemini_dir / "antigravity-cli"
+    ag_app.mkdir(parents=True, exist_ok=True)
+    (ag_app / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["run_command(pytest *)"], "deny": ["read_file(.env)"]}}),
+        encoding="utf-8",
+    )
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}),
+        encoding="utf-8",
+    )
+
+    ag_proj_dir, _ = store.create_venv("proj-agy-clean", vendor="agy", from_vendor="agy", from_dir=str(repo), scope="project")
+    ag_proj_h = EnvironmentBundle.model_validate_json((ag_proj_dir / "ir" / "harness_ir.json").read_text(encoding="utf-8"))
+    assert ag_proj_h.permissions == PermissionProfile()
+
+    cl_proj_dir, _ = store.create_venv("proj-cl-clean", vendor="claude", from_vendor="claude", from_dir=str(repo), scope="project")
+    cl_proj_h = EnvironmentBundle.model_validate_json((cl_proj_dir / "ir" / "harness_ir.json").read_text(encoding="utf-8"))
+    assert cl_proj_h.permissions == PermissionProfile()
+
+    # 2. Codex headless `exec` flag compatibility: `codex exec ... -c approval_policy=... --trust [resume <SID>] <PROMPT>`
+    perm_h = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000123",
+        src_roots=_make_roots(repo),
+        permissions=PermissionProfile(tier=2),
+    )
+    store.create_venv("cx-exec-fresh", vendor="codex", workdir=str(repo), seed_harness=perm_h)
+    fresh_argv: list[str] = []
+    assert (
+        store.run_venv(
+            "cx-exec-fresh",
+            headless_prompt="Run fresh check",
+            extra_args=["--skip-git-repo-check"],
+            runner_fn=lambda a: (fresh_argv.extend(a), 0)[1],
+        )
+        == 0
+    )
+    assert fresh_argv[:2] == ["codex", "exec"]
+    assert "-a" not in fresh_argv and "--ask-for-approval" not in fresh_argv
+    assert "-c" in fresh_argv and 'approval_policy="on-request"' in fresh_argv
+    assert "--trust" in fresh_argv
+    assert "resume" not in fresh_argv
+    assert fresh_argv[-2:] == ["Run fresh check", "--skip-git-repo-check"]
+
+    _, cx_res_meta = store.create_venv(
+        "cx-exec-resume", vendor="codex", workdir=str(repo), seed_harness=perm_h, seed_content=_seed_two_turns(repo)
+    )
+    res_argv: list[str] = []
+    assert (
+        store.run_venv(
+            "cx-exec-resume",
+            headless_prompt="Run resumed check",
+            extra_args=["--json"],
+            runner_fn=lambda a: (res_argv.extend(a), 0)[1],
+        )
+        == 0
+    )
+    assert res_argv[:2] == ["codex", "exec"]
+    assert "-a" not in res_argv and "--ask-for-approval" not in res_argv
+    assert "--trust" in res_argv
+    assert res_argv[-4:] == ["resume", cx_res_meta.pinned_session_id, "Run resumed check", "--json"]
+
+    # 3. Agy headless `-p`: cli_flags before `-p`, and capsule restoration when pinned_session_id is None!
+    store.create_venv(
+        "agy-cap-headless", vendor="agy", workdir=str(repo), seed_harness=perm_h, seed_content=_seed_two_turns(repo)
+    )
+    ag_argv: list[str] = []
+    assert (
+        store.run_venv(
+            "agy-cap-headless",
+            headless_prompt="Continue task",
+            extra_args=["--extra-agy"],
+            runner_fn=lambda a: (ag_argv.extend(a), 0)[1],
+        )
+        == 0
+    )
+    assert ag_argv[0] == "agy"
+    assert ag_argv.index("--settings") < ag_argv.index("-p")
+    p_val = ag_argv[ag_argv.index("-p") + 1]
+    assert p_val == "Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\nContinue task"
+    assert ag_argv[-1] == "--extra-agy"
+

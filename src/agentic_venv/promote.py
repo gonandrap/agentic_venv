@@ -472,8 +472,15 @@ def _load_promotion_source(
     source_ref: str | Path,
     dry_run: bool,
 ) -> tuple[VendorId, EnvironmentBundle, dict[str, bytes], str]:
+    prefer_managed = (
+        isinstance(source_ref, str)
+        and "/" not in source_ref
+        and os.sep not in source_ref
+        and not source_ref.endswith(".avenv")
+        and (store.envs_dir / source_ref / "venv.json").is_file()
+    )
     cand = Path(source_ref).expanduser()
-    if cand.is_file():
+    if not prefer_managed and cand.is_file():
         with tempfile.TemporaryDirectory(prefix="avenv-promo-") as tmp_s:
             ext_d = ensure_dir_0700(Path(tmp_s) / "ext")
             loaded = read_avenv_archive(cand, ext_d)

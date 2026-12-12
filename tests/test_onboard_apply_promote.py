@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from conftest import git_run
-from agentic_venv.archive import read_avenv_archive
+from agentic_venv.archive import read_avenv_archive, write_avenv_archive
 from agentic_venv.git_ops import compute_porcelain_v2_digest
 from agentic_venv.models import (
     AgenticVenvError,
@@ -25,6 +25,7 @@ from agentic_venv.models import (
     IRAssistantStep,
     IRToolPair,
     IRTurn,
+    InactiveItemRecord,
     MCPServerItem,
     MemoryItem,
     PermissionProfile,
@@ -36,6 +37,7 @@ from agentic_venv.models import (
     SubagentItem,
     TaskChecklistItem,
 )
+from agentic_venv.selectors import HARNESS_PARTS
 from agentic_venv.onboard import (
     apply_avenv_into_venv,
     import_avenv,
@@ -1104,3 +1106,67 @@ def test_import_avenv_preflight_blocks_before_git_unpack_and_supports_existing_l
     assert Path(linked_meta.workdir_realpath) == existing_linked_wt
     assert (existing_linked_wt / "from_archive.py").read_text(encoding="utf-8") == "FROM_ARCHIVE = True\n"
     assert git_run(existing_linked_wt, "symbolic-ref", "--short", "HEAD") == "linked/dev"
+
+
+def test_final_review_apply_preserves_manifest_inactive_origin_and_promote_venv_shadowed_by_cwd_file(
+    hermetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del hermetic_env
+    repo, _ = _init_git_repo_with_bare_origin(tmp_path, "fr_onboard_repo")
+    store = VenvStore(home=tmp_path / "fr_onboard_store")
+    sha = "a" * 64
+
+    # 1. `apply_avenv_into_venv` preserves `origin_vendor` from `loaded.manifest.inactive_items`
+    store.create_venv("target-cx", vendor="codex", workdir=str(repo), scope="empty")
+    inc_harness = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000777",
+        src_roots=_make_roots(repo),
+        rules=[
+            RuleItem(
+                logical_name="CLAUDE.md",
+                source_abs_path=str(repo / "CLAUDE.md"),
+                body_markdown="# Promoted Rule\n",
+                sha256=sha,
+                source_scope="workspace_root",
+            )
+        ],
+        mcp_servers=[
+            MCPServerItem(name="ws_from_agy", scope="workspace", transport="ws", url="wss://ex.com/mcp", sha256=sha)
+        ],
+    )
+    delta_av = tmp_path / "delta_origin.avenv"
+    write_avenv_archive(
+        out_path=delta_av,
+        mode="harness",
+        parts=set(HARNESS_PARTS),
+        source_vendor="claude",
+        harness_ir=inc_harness,
+        inactive_items=[
+            InactiveItemRecord(
+                category="mcp_server",
+                logical_name="ws_from_agy",
+                origin_vendor="agy",
+                reason="ws unsupported",
+                warning_code="WARN_MCP_WS_UNSUPPORTED",
+            )
+        ],
+    )
+    applied_meta = apply_avenv_into_venv(store, delta_av, "target-cx", include_parts={"rules", "mcp"})
+    ws_inact = [i for i in applied_meta.inactive_items if i.logical_name == "ws_from_agy"]
+    assert len(ws_inact) == 1
+    assert ws_inact[0].origin_vendor == "agy"
+
+    # 2. `promote_source` resolves managed venv name even when a regular file of the same name exists in CWD
+    shadow_cwd = tmp_path / "shadow_cwd"
+    shadow_cwd.mkdir()
+    (shadow_cwd / "target-cx").write_text("not an avenv archive\n", encoding="utf-8")
+    monkeypatch.chdir(shadow_cwd)
+
+    promo_dst = tmp_path / "promo_dst_repo"
+    promo_dst.mkdir()
+    journal = promote_source(
+        store, "target-cx", to_vendor="codex", scope="project", target_dir=str(promo_dst), dry_run=True
+    )
+    assert any(p.endswith("AGENTS.md") for p in journal.created_paths)
+

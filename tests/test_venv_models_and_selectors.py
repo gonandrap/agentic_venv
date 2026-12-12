@@ -299,3 +299,39 @@ def test_selectors_edge_cases_runtime_type_hints_and_acyclic_imports() -> None:
         ],
         check=True,
     )
+
+
+def test_final_review_both_scope_user_parts_intersection_and_dropped_plugin_hooks() -> None:
+    bundle = _rich_bundle()
+    # Attach a global plugin hook in bundle.hooks referencing user-plug's source_dir
+    user_plug_dir = "/Users/dev/.claude/plugins/user-plug"
+    bundle.plugins[1].source_dir = user_plug_dir
+    bundle.hooks.append(
+        HookItem(
+            event="PreToolUse",
+            handler_type="command",
+            matcher="Bash",
+            command=f"{user_plug_dir}/check.sh",
+            plugin_root_dir=user_plug_dir,
+            sha256="9" * 64,
+        )
+    )
+
+    # 1. scope="both" with parts={"rules"} and user_parts={"rules", "skills", "mcp"} must intersect usr_parts with parts!
+    both_rules_only = filter_environment_bundle(
+        bundle, parts={"rules"}, scope="both", user_parts={"rules", "skills", "mcp"}
+    )
+    assert {r.logical_name for r in both_rules_only.rules} == {"CLAUDE.md", "global.md"}
+    assert both_rules_only.skills == []
+    assert both_rules_only.mcp_servers == []
+
+    # 2. Dropping global plugin (scope="project" or scope="both" without user "plugins") drops its HookItem too
+    proj_filtered = filter_environment_bundle(bundle, set(ALL_PARTS), scope="project")
+    assert [p.name for p in proj_filtered.plugins] == ["ws-plug"]
+    assert len(proj_filtered.hooks) == 1
+    assert proj_filtered.hooks[0].plugin_root_dir is None
+
+    both_no_user_plug = filter_environment_bundle(bundle, set(ALL_PARTS), scope="both", user_parts={"skills"})
+    assert [p.name for p in both_no_user_plug.plugins] == ["ws-plug"]
+    assert all(h.plugin_root_dir != user_plug_dir for h in both_no_user_plug.hooks)
+

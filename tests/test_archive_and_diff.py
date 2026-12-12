@@ -979,3 +979,84 @@ def test_round1_dotenv_envrc_oauth_nested_tar_symlink_and_content_session_memory
         unpack_git_content(escape_pack, sym_target)
     assert exc_sp.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
     assert not (outside_dir / "pwn.txt").exists()
+
+
+def test_final_review_non_utf8_redaction_pax_long_paths_and_diff_plugin_hook_digests(tmp_path: Path) -> None:
+    harness = _build_sample_harness(tmp_path)
+    secret_tok = b"sk-ant-api03-SECRET1234567890"
+    non_utf8_env = b"\xff\xfeAPI_SECRET=" + secret_tok + b"\nPORT=8080\n"
+    non_utf8_md = b"\xff\xfe# Notes\nToken: " + secret_tok + b"\n"
+    long_rel = "skills/tdd-helper/" + ("very_deep_nested_dir/" * 14) + "deep_check.sh"
+    assert len(f"harness/files/{long_rel}") > 270
+
+    av_redacted = tmp_path / "non_utf8_redacted.avenv"
+    write_avenv_archive(
+        out_path=av_redacted,
+        mode="harness",
+        parts=set(HARNESS_PARTS),
+        source_vendor="claude",
+        harness_ir=harness,
+        embedded_files={
+            "skills/tdd-helper/.env": non_utf8_env,
+            "skills/tdd-helper/notes.md": non_utf8_md,
+        },
+        redact=True,
+    )
+    assert secret_tok not in av_redacted.read_bytes()
+    loaded = read_avenv_archive(av_redacted, tmp_path / "ext_non_utf8")
+    assert secret_tok not in loaded.embedded_files["skills/tdd-helper/.env"]
+    assert b"<SET_ME>" in loaded.embedded_files["skills/tdd-helper/.env"]
+    assert secret_tok not in loaded.embedded_files["skills/tdd-helper/notes.md"]
+
+    av_pax = tmp_path / "pax_long_path.avenv"
+    write_avenv_archive(
+        out_path=av_pax,
+        mode="harness",
+        parts=set(HARNESS_PARTS),
+        source_vendor="claude",
+        harness_ir=harness,
+        embedded_files={long_rel: b"#!/bin/sh\necho pax-ok\n"},
+        redact=True,
+    )
+    loaded_pax = read_avenv_archive(av_pax, tmp_path / "ext_pax")
+    assert loaded_pax.embedded_files[long_rel] == b"#!/bin/sh\necho pax-ok\n"
+
+    # Diff checks: plugin sub-item change (same count) and embedded hook script content change
+    h_a = _build_sample_harness(tmp_path / "ha")
+    h_a.plugins[0].mcp_servers = [
+        MCPServerItem(
+            name="plug-mcp",
+            scope="workspace",
+            transport="stdio",
+            command="npx",
+            args=["@acme/mcp-v1"],
+            sha256="c" * 64,
+        )
+    ]
+    h_b = h_a.model_copy(deep=True)
+    h_b.plugins[0].mcp_servers[0].args = ["@acme/mcp-v2"]
+
+    av_a = tmp_path / "diff_plug_a.avenv"
+    av_b = tmp_path / "diff_plug_b.avenv"
+    write_avenv_archive(
+        av_a,
+        mode="harness",
+        parts=set(HARNESS_PARTS),
+        source_vendor="claude",
+        harness_ir=h_a,
+        embedded_files={"hooks/.claude/hooks/guard.sh": b"#!/bin/sh\necho guard-v1\n"},
+    )
+    write_avenv_archive(
+        av_b,
+        mode="harness",
+        parts=set(HARNESS_PARTS),
+        source_vendor="claude",
+        harness_ir=h_b,
+        embedded_files={"hooks/.claude/hooks/guard.sh": b"#!/bin/sh\necho guard-v2\n"},
+    )
+    d = diff_snapshots(av_a, av_b)
+    assert d["has_changes"] is True
+    assert d["changes"]["plugins"]["changed"] is True
+    assert "local-plug" in d["changes"]["plugins"]["modified"]
+    assert d["changes"]["hooks"]["changed"] is True
+

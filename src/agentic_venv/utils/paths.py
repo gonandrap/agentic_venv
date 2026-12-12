@@ -436,7 +436,7 @@ def atomic_write_0600(path: Path, data: bytes | str) -> str:
     """Write data via 0600 temp file + fsync(fd) + os.replace + fsync(dir), returning hex sha256."""
     raw = data.encode("utf-8") if isinstance(data, str) else data
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name[:64]}.", suffix=".tmp", dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
         view = memoryview(raw)

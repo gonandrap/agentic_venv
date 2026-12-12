@@ -814,7 +814,9 @@ def apply_avenv_into_venv(
             _copy_archive_blobs(loaded, venv_dir)
 
             active_bundle, inactive_items = evaluate_target_compatibility(
-                updated_harness, meta.vendor, prior_inactive=meta.inactive_items
+                updated_harness,
+                meta.vendor,
+                prior_inactive=[*meta.inactive_items, *loaded.manifest.inactive_items],
             )
             harness_json = updated_harness.model_dump_json(indent=2) + "\n"
             base_digest = _sha256_str(harness_json)

@@ -1191,7 +1191,7 @@ def teardown_worktree_on_rollback(journal: RollbackJournalV2, force: bool = Fals
             _run_git(wt_info.main_checkout_root, "branch", "-D", wt_info.created_branch)
 
 
-_ENV_LINE_RE = re.compile(r"^([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)(.*)$")
+_ENV_LINE_RE = re.compile(r"^([\ufeff\ufffd \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)(.*)$")
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|"
     r"SIGNING_?KEY|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|WEBHOOK_URL|BEARER|SESSION_KEY|"
@@ -1295,7 +1295,7 @@ def scrub_dotenv_to_template(raw_env_text: str) -> tuple[str, list[str]]:
         stripped_nl = line[: len(line) - len(nl)] if nl else line
         m = _ENV_LINE_RE.match(stripped_nl)
         if not m:
-            out_lines.append(line)
+            out_lines.append(scrub_text(line)[0])
             idx += 1
             continue
 
@@ -1334,9 +1334,10 @@ def scrub_dotenv_to_template(raw_env_text: str) -> tuple[str, list[str]]:
             if key not in seen_keys:
                 seen_keys.add(key)
                 placeholder_keys.append(key)
-            out_lines.append(f"{prefix}{key}{eq}<SET_ME>{trailing}{nl}")
+            clean_trailing = scrub_text(trailing)[0] if trailing else ""
+            out_lines.append(f"{prefix}{key}{eq}<SET_ME>{clean_trailing}{nl}")
         else:
-            out_lines.append(line)
+            out_lines.append(scrub_text(line)[0])
         idx += 1
 
     return "".join(out_lines), placeholder_keys

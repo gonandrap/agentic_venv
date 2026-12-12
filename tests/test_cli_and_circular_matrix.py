@@ -175,17 +175,32 @@ if env_dump := os.environ.get("AVENV_TEST_CAPTURE_ARGV"):
     Path(env_dump).write_text(json.dumps({"vendor": "codex", "argv": argv, "cwd": os.getcwd()}), encoding="utf-8")
 
 if "exec" in argv:
+    assert argv[0] == "exec", f"codex exec must be first subcommand, got: {argv}"
+    assert "-a" not in argv and "--ask-for-approval" not in argv, f"codex exec rejects -a: {argv}"
+    assert "--trust" in argv, f"codex exec requires --trust: {argv}"
     cx_home = Path(os.environ["CODEX_HOME"])
     cwd_real = os.path.realpath(argv[argv.index("-C") + 1] if "-C" in argv else os.getcwd())
-    ex_idx = argv.index("exec")
-    if ex_idx + 1 < len(argv) and argv[ex_idx + 1] == "resume":
-        sid = argv[ex_idx + 2]
-        prompt = argv[ex_idx + 3]
+    value_flags = {"-C", "--cd", "-s", "--sandbox", "-c", "--config", "-p", "--profile", "-m", "--model", "--add-dir", "-o", "--output-last-message"}
+    zero_flags = {"--trust", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "--json", "--ephemeral"}
+    pos_args = []
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in value_flags:
+            i += 2
+        elif tok in zero_flags or tok.startswith("--config=") or tok.startswith("--sandbox="):
+            i += 1
+        else:
+            pos_args.append(tok)
+            i += 1
+    if pos_args and pos_args[0] == "resume":
+        sid = pos_args[1]
+        prompt = pos_args[2]
         rollout = next((cx_home / "sessions").rglob(f"*{sid}*.jsonl"))
         lines = []
     else:
         sid = "01950000-2222-7000-8000-" + uuid.uuid4().hex[:12]
-        prompt = argv[ex_idx + 1]
+        prompt = pos_args[0]
         rollout = cx_home / "sessions" / "2026" / "12" / "12" / f"rollout-2026-12-12T12-00-00-{sid}.jsonl"
         rollout.parent.mkdir(parents=True, exist_ok=True)
         lines = [
@@ -1041,3 +1056,59 @@ def test_cli_human_readable_outputs_and_venv_to_venv_diff(
     # Human doctor & python -m agentic_venv --version check
     assert main(["doctor", "--workdir", str(repo)]) == 0
     assert "agentic-venv doctor: OK" in capsys.readouterr().out
+
+
+def test_final_review_cli_run_double_dash_option_value_and_export_project_perm_isolation(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_live_turn_mock_clis(hermetic_env["mock_bin"])
+    claude_dir = hermetic_env["claude_dir"]
+    gemini_dir = hermetic_env["gemini_dir"]
+    repo = _init_dirty_repo(tmp_path / "fr_cli_repo")
+
+    # 1. `["run", name, "--headless", "--"]` must treat `"--"` as the value of `--headless`, NOT passthrough separator!
+    assert main(["create", "dash-cl", "--vendor", "claude", "--workdir", str(repo), "--scope", "empty", "--json"]) == 0
+    _ = capsys.readouterr()
+
+    cap_f = tmp_path / "cap_dash.json"
+    monkeypatch.setenv("AVENV_TEST_CAPTURE_ARGV", str(cap_f))
+    assert main(["run", "dash-cl", "--headless", "--"]) == 0
+    _ = capsys.readouterr()
+    cap_1 = json.loads(cap_f.read_text(encoding="utf-8"))
+    p_idx = cap_1["argv"].index("-p")
+    assert cap_1["argv"][p_idx + 1] == "--"
+
+    # And `["run", name, "--headless", "--", "--", "--verbose"]` passes both prompt "--" and extra "--verbose"
+    assert main(["run", "dash-cl", "--headless", "--", "--", "--verbose"]) == 0
+    _ = capsys.readouterr()
+    cap_2 = json.loads(cap_f.read_text(encoding="utf-8"))
+    p2_idx = cap_2["argv"].index("-p")
+    assert cap_2["argv"][p2_idx + 1] == "--"
+    assert "--verbose" in cap_2["argv"]
+    monkeypatch.delenv("AVENV_TEST_CAPTURE_ARGV", raising=False)
+
+    # 2. Direct `export harness --scope project` for agy and claude must not leak host user permissions
+    ag_app = gemini_dir / "antigravity-cli"
+    ag_app.mkdir(parents=True, exist_ok=True)
+    (ag_app / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["run_command(rm *)"]}}), encoding="utf-8"
+    )
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}), encoding="utf-8"
+    )
+
+    ag_exp = tmp_path / "ag_proj.avenv"
+    cl_exp = tmp_path / "cl_proj.avenv"
+    assert main(["export", "harness", "--from-vendor", "agy", "--from-dir", str(repo), "--scope", "project", "-o", str(ag_exp), "--json"]) == 0
+    _ = capsys.readouterr()
+    assert main(["export", "harness", "--from-vendor", "claude", "--from-dir", str(repo), "--scope", "project", "-o", str(cl_exp), "--json"]) == 0
+    _ = capsys.readouterr()
+
+    loaded_ag = read_avenv_archive(ag_exp, tmp_path / "ext_ag_proj")
+    loaded_cl = read_avenv_archive(cl_exp, tmp_path / "ext_cl_proj")
+    assert loaded_ag.harness_ir is not None and loaded_ag.harness_ir.permissions == PermissionProfile()
+    assert loaded_cl.harness_ir is not None and loaded_cl.harness_ir.permissions == PermissionProfile()
+

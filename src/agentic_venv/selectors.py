@@ -128,7 +128,7 @@ def filter_environment_bundle(
         usr_parts = set(parts & user_parts) if user_parts is not None else set(parts)
     else:  # scope == "both"
         proj_parts = set(parts)
-        usr_parts = set(user_parts) if user_parts is not None else set(parts)
+        usr_parts = (set(parts) & set(user_parts)) if user_parts is not None else set(parts)
 
     rules = [
         r.model_copy(deep=True)
@@ -154,15 +154,22 @@ def filter_environment_bundle(
             or (a.scope != "global" and "agents" in proj_parts)
         )
     ]
-    plugins = [
-        p.model_copy(deep=True)
-        for p in bundle.plugins
-        if (
-            (p.scope == "global" and "plugins" in usr_parts)
-            or (p.scope != "global" and "plugins" in proj_parts)
+    def keep_plugin(p: Any) -> bool:
+        return (p.scope == "global" and "plugins" in usr_parts) or (
+            p.scope != "global" and "plugins" in proj_parts
         )
-    ]
-    hooks = [h.model_copy(deep=True) for h in bundle.hooks] if "hooks" in proj_parts else []
+
+    plugins = [p.model_copy(deep=True) for p in bundle.plugins if keep_plugin(p)]
+    dropped_plugin_roots = {p.source_dir for p in bundle.plugins if p.source_dir and not keep_plugin(p)}
+    hooks = (
+        [
+            h.model_copy(deep=True)
+            for h in bundle.hooks
+            if not (h.plugin_root_dir and h.plugin_root_dir in dropped_plugin_roots)
+        ]
+        if "hooks" in proj_parts
+        else []
+    )
     mcp_servers = [
         m.model_copy(deep=True)
         for m in bundle.mcp_servers
