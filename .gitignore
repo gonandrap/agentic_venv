@@ -7,5 +7,8 @@ __pycache__/
 dist/
 build/
 .port_session/
+.agentic_venv/
+.agentic-venv/
+.superpowers/
 .worktrees/
 .DS_Store

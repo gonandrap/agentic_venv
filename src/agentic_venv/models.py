@@ -22,6 +22,8 @@ LifecycleState = Literal[
 ]
 LivenessStatus = Literal["IDLE", "LIVE_FOREGROUND", "LIVE_BACKGROUND_TASK", "RECENT_WRITE_LOCK"]
 SecurityTier = Literal[0, 1, 2, 3, 4]
+SnapshotMode = Literal["harness", "content", "both"]
+ScopeMode = Literal["empty", "project", "user", "both"]
 
 
 class ExitCode(IntEnum):
@@ -378,7 +380,7 @@ class PortResult(StrictModel):
     error_code: str | None = None
 
 
-class PortSessionError(Exception):
+class AgenticVenvError(Exception):
     def __init__(
         self,
         code: str,
@@ -391,6 +393,9 @@ class PortSessionError(Exception):
         self.message = message
         self.exit_code = exit_code
         self.result = result
+
+
+PortSessionError = AgenticVenvError
 
 
 class WorktreeJournal(StrictModel):
@@ -441,3 +446,78 @@ class RollbackJournalV2(StrictModel):
     source_disposition: SourceDispositionJournal
     created_dirs: list[str] = []
     mutations: list[MutationRecord] = []
+
+
+class LineageHop(StrictModel):
+    hop_index: int
+    vendor: VendorId
+    venv_name: str
+    session_id: str | None = None
+    turn_count: int = 0
+    timestamp: str
+
+
+class InactiveItemRecord(StrictModel):
+    category: str
+    logical_name: str
+    origin_vendor: VendorId
+    reason: str
+    warning_code: str
+
+
+class VenvMetadata(StrictModel):
+    schema_version: Literal[1] = 1
+    venv_id: str
+    name: str
+    vendor: VendorId
+    created_at: str
+    workdir_realpath: str
+    worktree_managed: bool = False
+    git_common_root: str | None = None
+    git_origin_url: str | None = None
+    pinned_session_id: str | None = None
+    seeded_turn_count: int = 0
+    synced_turn_count: int = 0
+    base_harness_digest: str = ""
+    overlay_mounted: bool = False
+    overlay_created_relpaths: list[str] = []
+    inactive_items: list[InactiveItemRecord] = []
+    lineage: list[LineageHop] = []
+    host_global_warnings: list[str] = []
+
+
+class GitBundleMeta(StrictModel):
+    origin_url: str | None = None
+    branch: str | None = None
+    head_sha: str | None = None
+    merge_base_sha: str | None = None
+    has_bundle: bool = False
+    bundle_is_full_clone: bool = False
+    porcelain_v2_digest: str = ""
+    env_template_files: dict[str, str] = {}
+
+
+class AvenvManifest(StrictModel):
+    schema_version: Literal[1] = 1
+    mode: SnapshotMode
+    source_vendor: VendorId
+    source_venv_name: str = ""
+    exported_at: str
+    bundle_sha256: str
+    parts_included: list[str]
+    required_binaries: list[str] = []
+    required_env_vars: list[str] = []
+    inactive_items: list[InactiveItemRecord] = []
+    lineage: list[LineageHop] = []
+    counts: dict[str, int] = {}
+
+
+class PromotionJournal(StrictModel):
+    promotion_id: str
+    created_at: str
+    target_vendor: VendorId
+    scope: Literal["user", "project"]
+    target_root: str
+    created_paths: list[str] = []
+    backup_files: dict[str, str] = {}
+    fence_targets: list[str] = []

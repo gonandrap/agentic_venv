@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     EnvironmentBundle,
     EnvWriteResult,
@@ -21,14 +21,14 @@ from port_session.models import (
     SubagentItem,
     VendorId,
 )
-from port_session.transactions import TransactionManager
-from port_session.translators.rules_memory import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.translators.rules_memory import (
     _ensure_agy_plugin_json,
     _is_within,
     _register_exclude_paths,
     _slugify,
 )
-from port_session.utils.frontmatter import emit_frontmatter
+from agentic_venv.utils.frontmatter import emit_frontmatter
 
 _VENDOR_PRIVATE_SKILL_KEYS = {"context", "agent", "allowed-tools", "argument-hint", "model", "hooks"}
 _DYN_SHELL_RE = re.compile(r"!\`([^`\r\n]+)\`")

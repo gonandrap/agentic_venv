@@ -12,8 +12,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from port_session.models import IRTurn, SessionIR
-from port_session.utils.paths import atomic_write_0600, ensure_dir_0700
+from agentic_venv.models import IRTurn, SessionIR
+from agentic_venv.utils.paths import atomic_write_0600, ensure_dir_0700
 
 SEC_ENV_ASSIGN_RE: re.Pattern[str] = re.compile(
     r"(?im)^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]*_)?(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET)"

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     EnvWriteResult,
     ExitCode,
@@ -24,14 +24,14 @@ from port_session.models import (
     PortSessionError,
     VendorId,
 )
-from port_session.transactions import TransactionManager
-from port_session.translators.mcp_permissions import _shorten_mcp_name
-from port_session.translators.rules_memory import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.translators.mcp_permissions import _shorten_mcp_name
+from agentic_venv.translators.rules_memory import (
     _ensure_agy_plugin_json,
     _register_exclude_paths,
     _resolve_codex_trust,
 )
-from port_session.utils.paths import canonical_path
+from agentic_venv.utils.paths import canonical_path
 
 _CLAUDE_TOOL_EVENTS = {"PreToolUse", "PostToolUse", "PermissionRequest", "PostToolUseFailure"}
 _CODEX_TOOL_EVENTS = {"PreToolUse", "PostToolUse", "PermissionRequest"}

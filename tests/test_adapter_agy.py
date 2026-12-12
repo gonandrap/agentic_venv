@@ -21,9 +21,9 @@ from typing import Any
 
 import pytest
 
-from port_session.adapters.agy import AgyAdapter
-from port_session.adapters.base import VendorAdapter
-from port_session.models import (
+from agentic_venv.adapters.agy import AgyAdapter
+from agentic_venv.adapters.base import VendorAdapter
+from agentic_venv.models import (
     EnvironmentBundle,
     ExitCode,
     HookItem,
@@ -41,8 +41,8 @@ from port_session.models import (
     SubagentItem,
     WorktreeJournal,
 )
-from port_session.transactions import TransactionManager
-from port_session.utils.paths import canonical_path, derive_port_ids, resolve_git_roots
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.utils.paths import canonical_path, derive_port_ids, resolve_git_roots
 try:
     from tests.conftest import git_run
 except ModuleNotFoundError:
@@ -900,7 +900,7 @@ def test_agy_validate_target_catches_rule_skill_and_64char_mcp_violations(
     adapter = AgyAdapter()
     env_res = adapter.write_environment(bundle, dst_roots, str(dst_repo), ids, tx, opts)
     cap_path = dst_repo / ".port_session" / ids.port_id / "capsule.md"
-    from port_session.models import SessionIR
+    from agentic_venv.models import SessionIR
 
     ir = SessionIR(
         source_vendor="claude",
@@ -1212,7 +1212,7 @@ def test_agy_i2_validate_target_plugin_cli_concrete_64char_mcp_and_ws_hooks_json
     adapter = AgyAdapter()
     env_res = adapter.write_environment(bundle, dst_roots, str(dst_repo), ids, tx, opts)
     cap_path = dst_repo / ".port_session" / ids.port_id / "capsule.md"
-    from port_session.models import SessionIR
+    from agentic_venv.models import SessionIR
 
     ir = SessionIR(source_vendor="claude", source_cli_version="2.1.7", session_id="31f3f224-f440-41ac-9244-b27ff054116d", source_cwd_realpath=str(dst_repo))
     ses_res = adapter.write_session(ir, [], "# Capsule\nok\n", cap_path, str(dst_repo), str(dst_repo), ids, tx, opts)
@@ -1502,7 +1502,7 @@ def test_agy_relative_app_data_dir_and_blob_raw_summary_roundtrip(
     assert restored_row[1] == raw_blob
 
     # Verify CASCADE_RUN_STATUS_RUNNING liveness, coexisting config/ DB restore routing, and doctor() summary DB check!
-    from port_session.orchestrator import Orchestrator
+    from agentic_venv.orchestrator import Orchestrator
     doc_rep = Orchestrator().doctor(str(ws_repo))
     assert doc_rep["sqlite_ro"].get("agy_summaries") is True
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     DispositionMode,
     EnvironmentBundle,
@@ -24,7 +24,7 @@ from port_session.models import (
 )
 
 if TYPE_CHECKING:
-    from port_session.transactions import TransactionManager
+    from agentic_venv.transactions import TransactionManager
 
 
 @runtime_checkable

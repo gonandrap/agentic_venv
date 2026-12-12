@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "port-session"
+name = "agentic-venv"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2.0", "tomlkit>=0.12", "pyyaml>=6.0"]
@@ -12,7 +12,7 @@ dependencies = ["pydantic>=2.0", "tomlkit>=0.12", "pyyaml>=6.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-port-session = "port_session.cli:main"
+agentic-venv = "agentic_venv.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

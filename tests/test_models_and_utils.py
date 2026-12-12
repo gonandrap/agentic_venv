@@ -19,8 +19,8 @@ import tomlkit
 from pydantic import ValidationError
 
 from conftest import git_run
-from port_session.adapters.base import VendorAdapter
-from port_session.models import (
+from agentic_venv.adapters.base import VendorAdapter
+from agentic_venv.models import (
     CompactionCheckpoint,
     DiagnosticWarning,
     EnvironmentBundle,
@@ -57,7 +57,7 @@ from port_session.models import (
     TaskChecklistItem,
     WorktreeJournal,
 )
-from port_session.utils.frontmatter import (
+from agentic_venv.utils.frontmatter import (
     emit_frontmatter,
     expand_brace_globs,
     parse_frontmatter,
@@ -65,7 +65,7 @@ from port_session.utils.frontmatter import (
     strip_markdown_fence,
     upsert_markdown_fence,
 )
-from port_session.utils.paths import (
+from agentic_venv.utils.paths import (
     atomic_write_0600,
     canon_path,
     canonical_path,
@@ -82,7 +82,7 @@ from port_session.utils.paths import (
     uuid4_str,
     uuid7_str,
 )
-from port_session.utils.redact import (
+from agentic_venv.utils.redact import (
     SEC_ENV_ASSIGN_RE,
     externalize_and_scrub_ir,
     externalize_blobs,
@@ -91,7 +91,7 @@ from port_session.utils.redact import (
     scrub_text,
     shannon_entropy,
 )
-from port_session.utils.toml_merge import (
+from agentic_venv.utils.toml_merge import (
     merge_codex_4layer,
     merge_codex_4layer_config,
     remove_ported_toml_keys,
@@ -647,7 +647,7 @@ def test_uuid_generators_and_derive_port_ids_collision_widening(
     fixed_port_uuid = "0193b5e2-7c40-7a11-9b88-4f2a1c90e3d1"
     fixed_target_u7 = "0193b5e2-7c41-7000-8000-abcdef012345"
     seq = iter([fixed_port_uuid, fixed_target_u7])
-    monkeypatch.setattr("port_session.utils.paths.generate_uuid7", lambda: next(seq))
+    monkeypatch.setattr("agentic_venv.utils.paths.generate_uuid7", lambda: next(seq))
 
     ids_codex = derive_port_ids(roots, "codex", None, codex_home, agy_cfg)
     assert ids_codex.port_uuid == fixed_port_uuid
@@ -660,7 +660,7 @@ def test_uuid_generators_and_derive_port_ids_collision_widening(
 
     # Simulate collision on codex_home/ps-4f2a.config.toml and verify widening to 5-hex (<= 8 chars total) + UUIDv4 for claude
     (codex_home / "ps-4f2a.config.toml").write_text("# existing\n", encoding="utf-8")
-    monkeypatch.setattr("port_session.utils.paths.generate_uuid7", lambda: fixed_port_uuid)
+    monkeypatch.setattr("agentic_venv.utils.paths.generate_uuid7", lambda: fixed_port_uuid)
     ids_claude = derive_port_ids(roots, "claude", None, codex_home, agy_cfg)
     assert ids_claude.hex_token == "4f2a1"
     assert ids_claude.port_id == "ps-4f2a1"
@@ -1071,10 +1071,10 @@ def test_acyclic_imports_and_runtime_type_hints() -> None:
             sys.executable,
             "-c",
             (
-                "import sys, port_session.models, port_session.adapters.base, "
-                "port_session.utils.paths, port_session.utils.redact, "
-                "port_session.utils.toml_merge, port_session.utils.frontmatter; "
-                "assert 'port_session.transactions' not in sys.modules"
+                "import sys, agentic_venv.models, agentic_venv.adapters.base, "
+                "agentic_venv.utils.paths, agentic_venv.utils.redact, "
+                "agentic_venv.utils.toml_merge, agentic_venv.utils.frontmatter; "
+                "assert 'agentic_venv.transactions' not in sys.modules"
             ),
         ],
         check=True,
@@ -1218,7 +1218,7 @@ def test_m1_m2_m3_git_env_override_clean_fence_strip_and_non_overlapping_stub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # M-1: _git_env unconditionally overrides inherited GIT_CONFIG_GLOBAL / GIT_CONFIG_NOSYSTEM
-    from port_session.utils.paths import _git_env
+    from agentic_venv.utils.paths import _git_env
 
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/nonexistent/blocked/.gitconfig-personal")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")

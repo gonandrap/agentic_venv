@@ -15,7 +15,7 @@ from typing import Any
 
 import tomlkit
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     EnvironmentBundle,
     EnvWriteResult,
@@ -29,16 +29,16 @@ from port_session.models import (
     SecurityTier,
     VendorId,
 )
-from port_session.transactions import TransactionManager
-from port_session.translators.rules_memory import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.translators.rules_memory import (
     _apply_codex_4layer_patch,
     _ensure_agy_plugin_json,
     _is_within,
     _register_exclude_paths,
     _resolve_codex_trust,
 )
-from port_session.utils.paths import canonical_path, ensure_dir_0700
-from port_session.utils.redact import scrub_text, shannon_entropy
+from agentic_venv.utils.paths import canonical_path, ensure_dir_0700
+from agentic_venv.utils.redact import scrub_text, shannon_entropy
 
 _ENV_EXPR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:([:?+-])([^}]*))?\}")
 _PURE_VAR_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")

@@ -10,7 +10,7 @@ import math
 import re
 from pathlib import Path
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     EnvWriteResult,
     GitWorktreeState,
@@ -22,7 +22,7 @@ from port_session.models import (
     StrategyMode,
     VendorId,
 )
-from port_session.utils.redact import scrub_ir_leaves, scrub_text
+from agentic_venv.utils.redact import scrub_ir_leaves, scrub_text
 
 _CAPSULE_MAX_TOKENS = 8_000
 _CAPSULE_MAX_BYTES = 32_768

@@ -1,10 +1,10 @@
-"""Module entrypoint for `python -m port_session` (ARCH-01 §2)."""
+"""Module entrypoint for `python -m agentic_venv` (ARCH-01 §2)."""
 
 from __future__ import annotations
 
 import sys
 
-from port_session.cli import main
+from agentic_venv.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

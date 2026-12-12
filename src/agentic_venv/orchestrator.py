@@ -17,18 +17,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from port_session.adapters.agy import AgyAdapter
-from port_session.adapters.base import VendorAdapter
-from port_session.adapters.claude import ClaudeAdapter
-from port_session.adapters.codex import CodexAdapter
-from port_session.git_ops import (
+from agentic_venv.adapters.agy import AgyAdapter
+from agentic_venv.adapters.base import VendorAdapter
+from agentic_venv.adapters.claude import ClaudeAdapter
+from agentic_venv.adapters.codex import CodexAdapter
+from agentic_venv.git_ops import (
     clone_dirty_worktree,
     clone_plain_dir_cow,
     compute_porcelain_v2_digest,
     inspect_git_state,
     resolve_worktree_plan,
 )
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     DispositionMode,
     EnvironmentBundle,
@@ -51,15 +51,15 @@ from port_session.models import (
     VendorId,
     WorktreeJournal,
 )
-from port_session.transactions import TransactionManager
-from port_session.translators.capsule import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.translators.capsule import (
     _infer_blob_metadata,
     estimate_tokens,
     render_archival_transcript,
     render_capsule_markdown,
     slice_tail_window,
 )
-from port_session.utils.paths import (
+from agentic_venv.utils.paths import (
     atomic_write_0600,
     canonical_path,
     derive_port_ids,
@@ -67,7 +67,7 @@ from port_session.utils.paths import (
     resolve_git_roots,
     sqlite_ro_backup,
 )
-from port_session.utils.redact import externalize_and_scrub_ir, scrub_ir_leaves
+from agentic_venv.utils.redact import externalize_and_scrub_ir, scrub_ir_leaves
 
 _ALL_VENDORS: tuple[VendorId, VendorId, VendorId] = ("claude", "codex", "agy")
 

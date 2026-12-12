@@ -12,7 +12,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     ExitCode,
     GitWorktreeState,
@@ -22,7 +22,7 @@ from port_session.models import (
     PortSessionError,
     RollbackJournalV2,
 )
-from port_session.utils.paths import (
+from agentic_venv.utils.paths import (
     atomic_write_0600,
     canonical_path,
     ensure_dir_0700,

@@ -10,7 +10,7 @@ import tomlkit
 from tomlkit.container import Container
 from tomlkit.items import Table
 
-from port_session.utils.frontmatter import strip_markdown_fence, upsert_markdown_fence
+from agentic_venv.utils.frontmatter import strip_markdown_fence, upsert_markdown_fence
 
 _RESERVED_PATCH_KEYS = {
     "developer_instructions",

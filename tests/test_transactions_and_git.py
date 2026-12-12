@@ -15,7 +15,7 @@ import pytest
 import tomlkit
 
 from conftest import git_run
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     ExitCode,
     GitWorktreeState,
@@ -27,16 +27,16 @@ from port_session.models import (
     SourceDispositionJournal,
     WorktreeJournal,
 )
-from port_session.utils.frontmatter import upsert_markdown_fence
-from port_session.utils.paths import (
+from agentic_venv.utils.frontmatter import upsert_markdown_fence
+from agentic_venv.utils.paths import (
     canonical_path,
     derive_port_ids,
     git_exclude_upsert,
     resolve_git_roots,
 )
-from port_session.utils.toml_merge import upsert_codex_project_trust
+from agentic_venv.utils.toml_merge import upsert_codex_project_trust
 
-from port_session.git_ops import (
+from agentic_venv.git_ops import (
     clone_dirty_worktree,
     clone_plain_dir_cow,
     compute_porcelain_v2_digest,
@@ -45,7 +45,7 @@ from port_session.git_ops import (
     resolve_worktree_plan,
     teardown_worktree_on_rollback,
 )
-from port_session.transactions import TransactionManager
+from agentic_venv.transactions import TransactionManager
 
 
 def _make_ids(
@@ -630,7 +630,7 @@ def test_clone_dirty_worktree_unborn_orphan_detached_head_and_submodules(tmp_pat
 def test_clone_dirty_worktree_mismatch_aborts_and_cleans_up_worktree_and_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import port_session.git_ops as git_ops_mod
+    import agentic_venv.git_ops as git_ops_mod
 
     repo = _init_repo_with_commit(tmp_path / "mismatch_repo", branch="main")
     (repo / "README.md").write_text("dirty edit\n", encoding="utf-8")
@@ -729,9 +729,9 @@ def test_transactions_acyclic_import_and_archive_0700_0600_modes(
         [
             sys.executable,
             "-c",
-            "import sys, port_session.transactions; "
+            "import sys, agentic_venv.transactions; "
             "assert not any(m in sys.modules for m in ("
-            "'port_session.adapters.claude', 'port_session.adapters.codex', 'port_session.adapters.agy'))",
+            "'agentic_venv.adapters.claude', 'agentic_venv.adapters.codex', 'agentic_venv.adapters.agy'))",
         ],
         capture_output=True,
         text=True,

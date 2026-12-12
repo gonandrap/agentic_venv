@@ -12,9 +12,9 @@ from typing import Any
 
 import pytest
 
-from port_session.adapters.base import VendorAdapter
-from port_session.adapters.claude import ClaudeAdapter
-from port_session.models import (
+from agentic_venv.adapters.base import VendorAdapter
+from agentic_venv.adapters.claude import ClaudeAdapter
+from agentic_venv.models import (
     DiagnosticWarning,
     ExitCode,
     GitRoots,
@@ -35,8 +35,8 @@ from port_session.models import (
     TaskChecklistItem,
     WorktreeJournal,
 )
-from port_session.transactions import TransactionManager
-from port_session.utils.paths import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.utils.paths import (
     canonical_path,
     derive_port_ids,
     encode_claude_project_slug,

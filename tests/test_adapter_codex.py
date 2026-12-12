@@ -17,9 +17,9 @@ import pytest
 import tomlkit
 
 from conftest import git_run
-from port_session.adapters.base import VendorAdapter
-from port_session.adapters.codex import CodexAdapter
-from port_session.models import (
+from agentic_venv.adapters.base import VendorAdapter
+from agentic_venv.adapters.codex import CodexAdapter
+from agentic_venv.models import (
     EnvWriteResult,
     ExitCode,
     IRAssistantStep,
@@ -32,8 +32,8 @@ from port_session.models import (
     SourceDispositionJournal,
     WorktreeJournal,
 )
-from port_session.transactions import TransactionManager
-from port_session.utils.paths import canonical_path, derive_port_ids, resolve_git_roots
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.utils.paths import canonical_path, derive_port_ids, resolve_git_roots
 
 
 def _init_codex_state_db(db_path: Path) -> sqlite3.Connection:
@@ -1254,7 +1254,7 @@ def test_codex_build_launch_command_deduplicates_p_flag_and_strips_forbidden_fla
     )
     adapter = CodexAdapter()
 
-    from port_session.models import SessionWriteResult
+    from agentic_venv.models import SessionWriteResult
 
     s_hybrid = SessionWriteResult(
         target_session_id=ids.target_session_id,
@@ -1489,7 +1489,7 @@ def test_review_c1_expose_archive_emits_add_dir_and_warning_without_writable_roo
     roots = resolve_git_roots(wt_real)
     tx, ids, archive_root = _make_tx_and_ids(tmp_path, repo_dir)
 
-    from port_session.models import EnvironmentBundle
+    from agentic_venv.models import EnvironmentBundle
 
     bundle = EnvironmentBundle(source_vendor="claude", source_session_id="31f3f224-f440-41ac-9244-b27ff054116d", src_roots=roots)
     adapter = CodexAdapter()
@@ -1538,7 +1538,7 @@ def test_review_c2_o1_watermark_corrupt_fallback_and_0700_port_session_dir(tmp_p
     conn.commit()
 
     tx, ids, _ = _make_tx_and_ids(tmp_path, repo_dir)
-    from port_session.models import TaskChecklistItem
+    from agentic_venv.models import TaskChecklistItem
 
     ir = SessionIR(
         source_vendor="claude",

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from port_session.models import (
+from agentic_venv.models import (
     CompactionCheckpoint,
     DiagnosticWarning,
     DispositionMode,
@@ -50,16 +50,16 @@ from port_session.models import (
     TaskChecklistItem,
     VendorId,
 )
-from port_session.translators.capsule import normalize_turns_for_target
-from port_session.translators.hooks import translate_hooks
-from port_session.translators.mcp_permissions import translate_mcp_and_permissions
-from port_session.translators.rules_memory import (
+from agentic_venv.translators.capsule import normalize_turns_for_target
+from agentic_venv.translators.hooks import translate_hooks
+from agentic_venv.translators.mcp_permissions import translate_mcp_and_permissions
+from agentic_venv.translators.rules_memory import (
     _register_exclude_paths,
     translate_rules_and_memories,
 )
-from port_session.translators.skills_plugins import compile_skills_subagents_plugins
-from port_session.utils.frontmatter import parse_frontmatter
-from port_session.utils.paths import (
+from agentic_venv.translators.skills_plugins import compile_skills_subagents_plugins
+from agentic_venv.utils.frontmatter import parse_frontmatter
+from agentic_venv.utils.paths import (
     atomic_write_0600,
     canonical_path,
     encode_claude_project_slug,
@@ -69,7 +69,7 @@ from port_session.utils.paths import (
 )
 
 if TYPE_CHECKING:
-    from port_session.transactions import TransactionManager
+    from agentic_venv.transactions import TransactionManager
 
 _PRUNE_WALK_DIRS = {
     ".git",

@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING, Any
 
 import tomlkit
 
-from port_session.git_ops import teardown_worktree_on_rollback
-from port_session.models import (
+from agentic_venv.git_ops import teardown_worktree_on_rollback
+from agentic_venv.models import (
     DiagnosticWarning,
     ExitCode,
     LifecycleState,
@@ -27,17 +27,17 @@ from port_session.models import (
     RollbackJournalV2,
     VendorId,
 )
-from port_session.utils.frontmatter import strip_markdown_fence, upsert_markdown_fence
-from port_session.utils.paths import (
+from agentic_venv.utils.frontmatter import strip_markdown_fence, upsert_markdown_fence
+from agentic_venv.utils.paths import (
     atomic_write_0600,
     canonical_path,
     ensure_dir_0700,
     git_exclude_remove,
 )
-from port_session.utils.toml_merge import remove_ported_toml_keys
+from agentic_venv.utils.toml_merge import remove_ported_toml_keys
 
 if TYPE_CHECKING:
-    from port_session.adapters.base import VendorAdapter
+    from agentic_venv.adapters.base import VendorAdapter
 
 
 _ALL_PORT_FENCES_RE = re.compile(

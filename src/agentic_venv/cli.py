@@ -9,9 +9,9 @@ import shlex
 import sys
 from typing import Any, NoReturn, cast
 
-from port_session import __version__
-from port_session.git_ops import inspect_git_state
-from port_session.models import (
+from agentic_venv import __version__
+from agentic_venv.git_ops import inspect_git_state
+from agentic_venv.models import (
     DispositionMode,
     ExitCode,
     PortOptions,
@@ -20,8 +20,8 @@ from port_session.models import (
     VendorId,
     WorktreeMode,
 )
-from port_session.orchestrator import Orchestrator
-from port_session.utils.paths import canonical_path
+from agentic_venv.orchestrator import Orchestrator
+from agentic_venv.utils.paths import canonical_path
 
 _SUBCOMMANDS = frozenset({"port", "list", "inspect", "rollback", "history", "doctor"})
 _PASSTHROUGH_TOP_FLAGS = frozenset({"-h", "--help", "--version"})

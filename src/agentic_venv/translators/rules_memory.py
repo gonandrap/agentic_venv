@@ -13,7 +13,7 @@ from typing import Any
 
 import tomlkit
 
-from port_session.models import (
+from agentic_venv.models import (
     DiagnosticWarning,
     EnvironmentBundle,
     EnvWriteResult,
@@ -26,13 +26,13 @@ from port_session.models import (
     TaskChecklistItem,
     VendorId,
 )
-from port_session.transactions import TransactionManager
-from port_session.utils.frontmatter import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.utils.frontmatter import (
     emit_frontmatter,
     expand_brace_globs,
     strip_markdown_fence,
 )
-from port_session.utils.paths import (
+from agentic_venv.utils.paths import (
     canonical_path,
     encode_claude_project_slug,
     ensure_dir_0700,
@@ -40,8 +40,8 @@ from port_session.utils.paths import (
     git_exclude_upsert,
     resolve_git_roots,
 )
-from port_session.utils.redact import scrub_text
-from port_session.utils.toml_merge import (
+from agentic_venv.utils.redact import scrub_text
+from agentic_venv.utils.toml_merge import (
     merge_codex_4layer_config,
     upsert_codex_project_trust,
 )

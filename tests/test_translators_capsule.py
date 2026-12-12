@@ -9,7 +9,7 @@ import math
 import typing
 from pathlib import Path
 
-from port_session.models import (
+from agentic_venv.models import (
     CompactionCheckpoint,
     DiagnosticWarning,
     EnvWriteResult,
@@ -23,15 +23,15 @@ from port_session.models import (
     SessionIR,
     TaskChecklistItem,
 )
-from port_session.translators.capsule import (
+from agentic_venv.translators.capsule import (
     normalize_turns_for_target,
     render_archive_transcript,
     render_archival_transcript,
     render_capsule_markdown,
     slice_tail_window,
 )
-from port_session.utils.paths import atomic_write_0600, ensure_dir_0700
-from port_session.utils.redact import externalize_and_scrub_ir
+from agentic_venv.utils.paths import atomic_write_0600, ensure_dir_0700
+from agentic_venv.utils.redact import externalize_and_scrub_ir
 
 
 def _est_tokens(text: str) -> int:

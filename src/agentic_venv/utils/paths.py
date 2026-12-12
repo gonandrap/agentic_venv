@@ -14,7 +14,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from port_session.models import GitRoots, PortIds, VendorId
+from agentic_venv.models import GitRoots, PortIds, VendorId
 
 
 def canonical_path(path: str | Path) -> str:
@@ -408,7 +408,11 @@ def ensure_dir_0700(path: Path) -> Path:
 
     anc = path
     while anc.parent != anc:
-        if ".port_session" in anc.parts or anc.name in ("archives", "archived-sources"):
+        if (
+            ".port_session" in anc.parts
+            or ".agentic-venv" in anc.parts
+            or anc.name in ("archives", "archived-sources")
+        ):
             try:
                 os.chmod(anc, 0o700)
             except OSError:
@@ -419,6 +423,13 @@ def ensure_dir_0700(path: Path) -> Path:
 
     os.chmod(path, 0o700)
     return path
+
+
+def get_agentic_venv_home() -> Path:
+    """Resolve `$AGENTIC_VENV_HOME` or `~/.agentic-venv` and ensure mode 0700."""
+    env_home = os.environ.get("AGENTIC_VENV_HOME", "").strip()
+    target = Path(env_home).expanduser() if env_home else (Path.home() / ".agentic-venv")
+    return ensure_dir_0700(target)
 
 
 def atomic_write_0600(path: Path, data: bytes | str) -> str:

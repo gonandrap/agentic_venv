@@ -18,7 +18,7 @@ import pytest
 import tomlkit
 
 from conftest import git_run
-from port_session.models import (
+from agentic_venv.models import (
     EnvironmentBundle,
     GitRoots,
     HookItem,
@@ -39,16 +39,16 @@ from port_session.models import (
     VendorId,
     WorktreeJournal,
 )
-from port_session.transactions import TransactionManager
-from port_session.translators.hooks import translate_hooks
-from port_session.translators.mcp_permissions import (
+from agentic_venv.transactions import TransactionManager
+from agentic_venv.translators.hooks import translate_hooks
+from agentic_venv.translators.mcp_permissions import (
     map_model_and_effort,
     translate_mcp_and_permissions,
 )
-from port_session.translators.rules_memory import translate_rules_and_memories
-from port_session.translators.skills_plugins import compile_skills_subagents_plugins
-from port_session.utils.frontmatter import parse_frontmatter
-from port_session.utils.paths import (
+from agentic_venv.translators.rules_memory import translate_rules_and_memories
+from agentic_venv.translators.skills_plugins import compile_skills_subagents_plugins
+from agentic_venv.utils.frontmatter import parse_frontmatter
+from agentic_venv.utils.paths import (
     canonical_path,
     encode_claude_project_slug,
     resolve_git_roots,
@@ -1281,15 +1281,15 @@ def test_zero_env_dereferencing_http_bridge_full_pipeline_and_clean_rollback(
 def test_acyclic_imports_and_exact_arch01_signatures() -> None:
     import inspect
 
-    import port_session.translators.hooks as m_hooks
-    import port_session.translators.mcp_permissions as m_mcp
-    import port_session.translators.rules_memory as m_rules
-    import port_session.translators.skills_plugins as m_skills
+    import agentic_venv.translators.hooks as m_hooks
+    import agentic_venv.translators.mcp_permissions as m_mcp
+    import agentic_venv.translators.rules_memory as m_rules
+    import agentic_venv.translators.skills_plugins as m_skills
 
-    # Verify zero runtime imports from port_session.adapters.*
+    # Verify zero runtime imports from agentic_venv.adapters.*
     for mod in (m_rules, m_skills, m_mcp, m_hooks):
         src_txt = inspect.getsource(mod)
-        assert "port_session.adapters" not in src_txt
+        assert "agentic_venv.adapters" not in src_txt
 
     assert list(inspect.signature(translate_rules_and_memories).parameters) == [
         "bundle", "dst", "dst_roots", "target_cwd", "ids", "tx", "opts"

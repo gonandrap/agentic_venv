@@ -20,12 +20,12 @@ try:
 except ModuleNotFoundError:
     from conftest import _write_executable, git_run  # type: ignore[no-redef]
 
-from port_session.adapters.agy import AgyAdapter
-from port_session.cli import build_parser, main
-from port_session.git_ops import compute_porcelain_v2_digest
-from port_session.models import ExitCode, PortSessionError, VendorId
-from port_session.orchestrator import Orchestrator
-from port_session.utils.paths import (
+from agentic_venv.adapters.agy import AgyAdapter
+from agentic_venv.cli import build_parser, main
+from agentic_venv.git_ops import compute_porcelain_v2_digest
+from agentic_venv.models import ExitCode, PortSessionError, VendorId
+from agentic_venv.orchestrator import Orchestrator
+from agentic_venv.utils.paths import (
     canonical_path,
     encode_claude_project_slug,
     generate_uuid4,
@@ -1069,7 +1069,7 @@ def test_qa_c2_agy_validate_target_exempts_sh_wrapped_mcp_env_warning_only(
     git_run(repo, "commit", "-m", "add sh-wrapped mcp servers")
     _seed_vendor_session_and_home("claude", repo, hermetic_env)
 
-    from port_session.translators.mcp_permissions import _shorten_mcp_name
+    from agentic_venv.translators.mcp_permissions import _shorten_mcp_name
 
     short_stdio_name, _ = _shorten_mcp_name("extremely-long-stdio-srv")
     seen_agy_args = tmp_path / "agy_validate_args.txt"
@@ -1163,7 +1163,7 @@ def test_task7_c1_sandbox_eperm_doctor_and_port_and_port_session_home_env(
     # 2. Seatbelt EPERM on port_home returns Exit 2 ERR_SANDBOX_HOST_REQUIRED (never Exit 1!)
     blocked_ph = tmp_path / "seatbelt_blocked_ps_home"
     monkeypatch.setenv("PORT_SESSION_HOME", str(blocked_ph))
-    import port_session.orchestrator as orch_mod
+    import agentic_venv.orchestrator as orch_mod
 
     orig_ensure = orch_mod.ensure_dir_0700
 

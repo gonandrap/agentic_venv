@@ -67,6 +67,7 @@ def hermetic_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, P
     orig_path = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin")
     monkeypatch.setenv("PATH", f"{mock_bin}{os.pathsep}{orig_path}")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("AGENTIC_VENV_HOME", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
     monkeypatch.setenv("CODEX_HOME", str(codex_dir))
     monkeypatch.setenv("CLAUDE_CODE_TMPDIR", str(claude_tmpdir))
