@@ -1874,6 +1874,8 @@ class CodexAdapter:
         sid, rollout_p, _ = self._locate_rollout_and_row(session_id)
         if not _UUID_RE.match(sid):
             raise PortSessionError("ERR_INVALID_SESSION_ID", f"Invalid Codex session UUID '{sid}'.", ExitCode.PREFLIGHT_BLOCKED)
+        if opts.dry_run:
+            return (str(archived_sources_root / "codex" / sid) if mode == "archive" else None), []
 
         codex_home = self._codex_home()
         codex_bin = shutil.which("codex")

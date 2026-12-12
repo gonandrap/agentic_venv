@@ -23,6 +23,7 @@ from port_session.models import (
     RollbackJournalV2,
 )
 from port_session.utils.paths import (
+    atomic_write_0600,
     canonical_path,
     ensure_dir_0700,
     git_exclude_remove,
@@ -354,7 +355,7 @@ def resolve_worktree_plan(
         mode = "new"
     elif opts.worktree_mode == "in-place":
         if opts.on_source == "keep":
-            if not opts.force_inplace_with_keep and not opts.interactive_tty:
+            if not opts.force_inplace_with_keep:
                 raise PortSessionError(
                     "ERR_SHARED_WORKTREE_CONFIRM_REQUIRED",
                     "Using --worktree in-place with --on-source keep risks clobbering edits; pass --force-inplace-with-keep to confirm.",
@@ -549,7 +550,7 @@ def _replay_dirty_state_steps_2_to_6(
         )
 
     staged_patch = stage_dir / "staged.patch"
-    staged_patch.write_bytes(staged_proc.stdout)
+    atomic_write_0600(staged_patch, staged_proc.stdout)
     if staged_proc.stdout:
         ap_staged = _run_git(
             dst_wt,
@@ -620,7 +621,7 @@ def _replay_dirty_state_steps_2_to_6(
         )
 
     unstaged_patch = stage_dir / "unstaged.patch"
-    unstaged_patch.write_bytes(unstaged_proc.stdout)
+    atomic_write_0600(unstaged_patch, unstaged_proc.stdout)
     if unstaged_proc.stdout:
         ap_unstaged = _run_git(
             dst_wt,

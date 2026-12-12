@@ -746,7 +746,12 @@ class AgyAdapter:
             ensure_dir_0700(dst_brain.parent)
             shutil.copytree(src_brain, dst_brain, symlinks=False, dirs_exist_ok=True)
             os.chmod(dst_brain, 0o700)
-            for root, _, fnames in os.walk(dst_brain):
+            for root, dnames, fnames in os.walk(dst_brain):
+                os.chmod(root, 0o700)
+                for dn in dnames:
+                    dp = Path(root) / dn
+                    if not os.path.islink(dp):
+                        os.chmod(dp, 0o700)
                 for fn in sorted(fnames):
                     fp = Path(root) / fn
                     os.chmod(fp, 0o600)
@@ -1805,6 +1810,7 @@ class AgyAdapter:
                 except (OSError, json.JSONDecodeError) as exc:
                     self._fail_validation(f"Invalid JSON in '{hooks_f}': {exc}")
 
+            sh_wrapped_servers: set[str] = set()
             mcp_f = p_dir / "mcp_config.json"
             if mcp_f.is_file():
                 try:
@@ -1828,12 +1834,14 @@ class AgyAdapter:
                         self._fail_validation(
                             f"Active Antigravity plugin '{plug_id}' must not declare 'variables' (server '{srv_k}')."
                         )
+                    if srv_v.get("command") == "/bin/sh":
+                        sh_wrapped_servers.add(srv_k)
                     plugin_servers.setdefault(plug_id, set()).add(srv_k)
 
             if agy_bin:
                 try:
                     vproc = subprocess.run(
-                        [agy_bin, "plugin", "validate", str(p_dir), "--strict", "--json"],
+                        [agy_bin, "plugin", "validate", str(p_dir), "--json"],
                         capture_output=True,
                         text=True,
                         timeout=5.0,
@@ -1860,9 +1868,18 @@ class AgyAdapter:
                                 if not isinstance(f_item, dict):
                                     continue
                                 sev = str(f_item.get("severity") or "").lower()
+                                msg_s = str(f_item.get("message") or "")
+                                if (
+                                    sev == "warning"
+                                    and "mcp configs don't expand environment variables" in msg_s.lower()
+                                    and f_item.get("file") in (None, "", "mcp_config.json")
+                                ):
+                                    m_srv = re.search(r'server\s+"([^"]+)"', msg_s)
+                                    if m_srv and m_srv.group(1) in sh_wrapped_servers:
+                                        continue
                                 if sev == "error" or (sev == "warning" and plug_id.startswith(("ps-", "pu-"))):
                                     self._fail_validation(
-                                        f"agy plugin validate reported {sev} on '{plug_id}': {f_item.get('message')}"
+                                        f"agy plugin validate reported {sev} on '{plug_id}': {msg_s}"
                                     )
                     elif vproc.returncode != 0:
                         self._fail_validation(f"agy plugin validate exited {vproc.returncode} on '{plug_id}'.")

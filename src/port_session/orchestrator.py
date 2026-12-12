@@ -207,7 +207,10 @@ def _vendor_home_roots() -> list[Path]:
 def _snapshot_vendor_dirs() -> set[str]:
     existing: set[str] = set()
     for root_p in _vendor_home_roots():
-        if not root_p.is_dir():
+        try:
+            if not root_p.is_dir():
+                continue
+        except OSError:
             continue
         existing.add(canonical_path(root_p))
         for dirpath, dirnames, _ in os.walk(root_p, followlinks=False):
@@ -222,7 +225,10 @@ def _record_newly_created_vendor_dirs(pre_dirs: set[str], tx: TransactionManager
         return
     changed = False
     for root_p in _vendor_home_roots():
-        if not root_p.is_dir():
+        try:
+            if not root_p.is_dir():
+                continue
+        except OSError:
             continue
         for dirpath, _, _ in os.walk(root_p, followlinks=False):
             real_d = canonical_path(dirpath)
@@ -280,25 +286,42 @@ def _render_preflight_box(
         f"{len(git_state.unstaged_files)} unstaged, "
         f"{len(git_state.untracked_files)} untracked"
     )
-    lines = [
-        f"┌─ port-session preflight ({ids.port_id}) " + "─" * 58 + "┐",
-        f"│ Lineage        : {src_vendor}@{src_ver} ({src_sid[:8]})  ──►  {dst_vendor}@{dst_ver} ({ids.target_session_id[:18]}...)",
-        f"│ Workspace      : {target_cwd} ({wt_mode}{br_note})",
-        f"│ Dirty Tree     : {dirty_str}",
-        f"│ Strategy       : {opts.strategy} ({tail_turns}/{ir_turns} turns + ~{capsule_tokens}-tok capsule.md; fallback: on)",
-        f"│ Scrub & Blobs  : {redaction_count} leaf secrets redacted | {blob_count} outputs (>16 KB) -> blobs/",
-        f"│ Environment    : {env_items_count} items | {tasks_count} tasks -> capsule §3 | {len(warnings)} warning(s)",
+    inner_w = 93
+
+    def _box_row(body: str) -> str:
+        clipped = body if len(body) <= inner_w else (body[: inner_w - 3] + "...")
+        return f"│ {clipped:<{inner_w}} │"
+
+    header_title = f"─ port-session preflight ({ids.port_id}) "
+    top_border = "┌" + header_title + "─" * max(1, (inner_w + 2) - len(header_title)) + "┐"
+    bot_border = "└" + "─" * (inner_w + 2) + "┘"
+
+    rows = [
+        top_border,
+        _box_row(
+            f"Lineage        : {src_vendor}@{src_ver} ({src_sid[:8]})  ──►  {dst_vendor}@{dst_ver} ({ids.target_session_id[:18]}...)"
+        ),
+        _box_row(f"Workspace      : {target_cwd} ({wt_mode}{br_note})"),
+        _box_row(f"Dirty Tree     : {dirty_str}"),
+        _box_row(
+            f"Strategy       : {opts.strategy} ({tail_turns}/{ir_turns} turns + ~{capsule_tokens}-tok capsule.md; fallback: on)"
+        ),
+        _box_row(f"Scrub & Blobs  : {redaction_count} leaf secrets redacted | {blob_count} outputs (>16 KB) -> blobs/"),
+        _box_row(
+            f"Environment    : {env_items_count} items | {tasks_count} tasks -> capsule §3 | {len(warnings)} warning(s)"
+        ),
     ]
     for w in warnings[:4]:
-        lines.append(f"│                  • {w.code} ({w.message[:64]})")
-    lines.extend(
+        desc = w.message if w.message and w.message != w.code else "diagnostic notice"
+        rows.append(_box_row(f"                 • {w.code} ({desc[:56]})"))
+    rows.extend(
         [
-            f"│ Source Action  : {opts.on_source} (source status: {liveness_status}; worktree: {wt_mode})",
-            f"│ Undo Command   : port-session rollback {ids.port_id}",
-            "└" + "─" * 93 + "┘",
+            _box_row(f"Source Action  : {opts.on_source} (source status: {liveness_status}; worktree: {wt_mode})"),
+            _box_row(f"Undo Command   : port-session rollback {ids.port_id}"),
+            bot_border,
         ]
     )
-    return "\n".join(lines) + "\n"
+    return "\n".join(rows) + "\n"
 
 
 class Orchestrator:
@@ -323,6 +346,9 @@ class Orchestrator:
     def _port_home(self) -> Path:
         if self._explicit_port_home is not None:
             return self._explicit_port_home
+        env_ph = os.environ.get("PORT_SESSION_HOME", "").strip()
+        if env_ph:
+            return Path(env_ph)
         return Path.home() / ".port_session"
 
     def _resolve_source_session(self, opts: PortOptions) -> tuple[VendorId, str, str | None]:
@@ -399,7 +425,7 @@ class Orchestrator:
         has_bg_tasks: bool,
         ids: PortIds,
         opts: PortOptions,
-    ) -> tuple[PortResult, int, int]:
+    ) -> tuple[PortResult, int, int, list[DiagnosticWarning]]:
         src_adapter = self.adapters[src_vendor]
         dst_adapter = self.adapters[dst_vendor]
         port_home = self._port_home()
@@ -450,13 +476,14 @@ class Orchestrator:
                     )
                 )
         if opts.expose_archive:
-            extra_warns.append(
-                DiagnosticWarning(
-                    code="WARN_UNREDACTED_ARCHIVE_EXPOSED_TO_SANDBOX",
-                    severity="security",
-                    message=f"Exposed unredacted archive {archive_dir} to target sandbox.",
+            if not any(w.code == "WARN_UNREDACTED_ARCHIVE_EXPOSED_TO_SANDBOX" for w in env_res.warnings):
+                extra_warns.append(
+                    DiagnosticWarning(
+                        code="WARN_UNREDACTED_ARCHIVE_EXPOSED_TO_SANDBOX",
+                        severity="security",
+                        message=f"Exposed unredacted archive {archive_dir} to target sandbox.",
+                    )
                 )
-            )
             if str(archive_dir) not in env_res.cli_flags:
                 env_res.cli_flags.extend(["--add-dir", str(archive_dir)])
 
@@ -558,6 +585,7 @@ class Orchestrator:
             ),
             estimate_tokens(capsule_md),
             len(raw_ir.tasks),
+            all_warnings,
         )
 
 
@@ -598,7 +626,7 @@ class Orchestrator:
         wt_mode, target_wt, target_cwd, wt_warnings = resolve_worktree_plan(opts, git_state, liveness, ids)
 
         if opts.dry_run:
-            dry_res, _, _ = self._simulate_dry_run_or_preview(
+            dry_res, _, _, _ = self._simulate_dry_run_or_preview(
                 src_vendor,
                 dst_vendor,
                 src_session_id,
@@ -621,7 +649,7 @@ class Orchestrator:
                     "Non-interactive execution requires --yes (-y) to confirm port.",
                     ExitCode.PREFLIGHT_BLOCKED,
                 )
-            preview_res, preview_cap_tok, preview_tasks_cnt = self._simulate_dry_run_or_preview(
+            preview_res, preview_cap_tok, preview_tasks_cnt, preview_warns = self._simulate_dry_run_or_preview(
                 src_vendor,
                 dst_vendor,
                 src_session_id,
@@ -658,17 +686,13 @@ class Orchestrator:
                 blob_count=int(pm.counts.get("externalized_blobs", 0) if pm else 0),
                 env_items_count=len(pm.environment_items) if pm else 0,
                 tasks_count=preview_tasks_cnt,
-                warnings=[
-                    DiagnosticWarning(code=c, severity="warning", message=c)
-                    for c in (pm.degradation_codes if pm else [])
-                ],
+                warnings=preview_warns,
                 liveness_status=liveness.status,
             )
             sys.stderr.write(box)
-            sys.stderr.write(f"Proceed with port {ids.port_id}? [Y/n]: ")
             sys.stderr.flush()
             try:
-                ans = input().strip().lower()
+                ans = input(f"Proceed with port {ids.port_id}? [Y/n]: ").strip().lower()
             except EOFError:
                 ans = "n"
             if ans not in ("", "y", "yes"):
@@ -681,8 +705,17 @@ class Orchestrator:
         # Phase 1A: Pre-Port Source Backup (INIT -> BACKED_UP)
         pre_vendor_dirs = _snapshot_vendor_dirs()
         port_home = self._port_home()
-        archive_dir = ensure_dir_0700(port_home / "archives" / ids.port_uuid)
-        backup_source_dir = ensure_dir_0700(archive_dir / "backup" / "source")
+        try:
+            archive_dir = ensure_dir_0700(port_home / "archives" / ids.port_uuid)
+            backup_source_dir = ensure_dir_0700(archive_dir / "backup" / "source")
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES) or isinstance(exc, PermissionError):
+                raise PortSessionError(
+                    "ERR_SANDBOX_HOST_REQUIRED",
+                    f"Cannot write to '{port_home}' due to sandbox restriction ({exc}); run port-session on the host.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                ) from exc
+            raise
         src_adapter.backup_source(src_session_id, backup_source_dir, allow_active=opts.allow_active)
 
         raw_ir, read_warns = src_adapter.read_session(
@@ -793,13 +826,14 @@ class Orchestrator:
             env_res = dst_adapter.write_environment(env_bundle, dst_roots, target_cwd, ids, tx, opts)
             expose_warns: list[DiagnosticWarning] = []
             if opts.expose_archive:
-                expose_warns.append(
-                    DiagnosticWarning(
-                        code="WARN_UNREDACTED_ARCHIVE_EXPOSED_TO_SANDBOX",
-                        severity="security",
-                        message=f"Exposed unredacted archive {archive_dir} to target sandbox via --add-dir.",
+                if not any(w.code == "WARN_UNREDACTED_ARCHIVE_EXPOSED_TO_SANDBOX" for w in env_res.warnings):
+                    expose_warns.append(
+                        DiagnosticWarning(
+                            code="WARN_UNREDACTED_ARCHIVE_EXPOSED_TO_SANDBOX",
+                            severity="security",
+                            message=f"Exposed unredacted archive {archive_dir} to target sandbox via --add-dir.",
+                        )
                     )
-                )
                 if str(archive_dir) not in env_res.cli_flags:
                     env_res.cli_flags.extend(["--add-dir", str(archive_dir)])
 
@@ -991,13 +1025,19 @@ class Orchestrator:
             )
             if child_exit == ExitCode.AUTO_ROLLED_BACK:
                 rb_manifest = manifest.model_copy(update={"rolled_back": True})
-                return PortResult(
+                crash_res = PortResult(
                     manifest=rb_manifest,
                     capsule_path=str(capsule_path),
                     archive_dir=str(archive_dir),
                     launch_argv=launch_argv,
                     exit_code=ExitCode.AUTO_ROLLED_BACK,
                     error_code="ERR_TARGET_EARLY_CRASH",
+                )
+                raise PortSessionError(
+                    "ERR_TARGET_EARLY_CRASH",
+                    f"Target CLI '{launch_argv[0]}' crashed in <5.0s; automatically rolled back port {ids.port_id}.",
+                    ExitCode.AUTO_ROLLED_BACK,
+                    result=crash_res,
                 )
 
         tx.transition("COMPLETED")
@@ -1093,13 +1133,16 @@ class Orchestrator:
             m_path = archive_dir / "manifest.json"
             manifest_dict = json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else None
 
-            modified_files: list[str] = []
+            latest_by_path: dict[str, MutationRecord] = {}
             for rec in journal.mutations:
-                mp = Path(rec.abs_path)
+                latest_by_path[rec.abs_path] = rec
+            modified_files: list[str] = []
+            for abs_p, rec in latest_by_path.items():
+                mp = Path(abs_p)
                 if mp.is_file():
                     cur_sha = hashlib.sha256(mp.read_bytes()).hexdigest()
                     if cur_sha != rec.post_sha256:
-                        modified_files.append(rec.abs_path)
+                        modified_files.append(abs_p)
 
             wt_dirty = False
             if (
@@ -1159,7 +1202,7 @@ class Orchestrator:
                 "subagents": len(bundle.subagents),
                 "plugins": len(bundle.plugins),
                 "hooks": len(bundle.hooks),
-                "mcp_servers": len(bundle.mcp_servers),
+                "mcp_servers": len(bundle.mcp_servers) + sum(len(p.mcp_servers) for p in bundle.plugins),
             },
             "warnings": [w.model_dump() for w in _dedupe_warnings([*r_warns, *e_warns])],
         }
@@ -1197,41 +1240,59 @@ class Orchestrator:
     def doctor(self, cwd: str) -> dict[str, Any]:
         real_cwd = canonical_path(cwd)
         port_home = self._port_home()
-        ensure_dir_0700(port_home)
-        ph_mode = stat.S_IMODE(port_home.stat().st_mode)
+        sandbox_blocked = False
+        ph_mode = 0
+        try:
+            ensure_dir_0700(port_home)
+            ph_mode = stat.S_IMODE(port_home.stat().st_mode)
+            port_home = Path(canonical_path(port_home))
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES) or isinstance(exc, PermissionError):
+                sandbox_blocked = True
+            else:
+                raise
 
         binaries: dict[str, str | None] = {}
         for v in _ALL_VENDORS:
             ad = self.adapters.get(v)
             binaries[v] = ad.detect_cli_version() if ad is not None else None
 
-        sandbox_blocked = False
         agy_conv_dir = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
-        if agy_conv_dir.exists():
-            try:
+        try:
+            if agy_conv_dir.exists():
                 os.listdir(agy_conv_dir)
-            except OSError as exc:
-                if exc.errno in (errno.EPERM, errno.EACCES):
-                    sandbox_blocked = True
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES) or isinstance(exc, PermissionError):
+                sandbox_blocked = True
 
         sqlite_checks: dict[str, bool] = {}
         codex_db = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "state_5.sqlite"
-        if codex_db.is_file():
-            try:
+        try:
+            if codex_db.is_file():
                 c = sqlite_ro_backup(codex_db)
                 c.close()
                 sqlite_checks["codex_state_5"] = True
-            except Exception:  # noqa: BLE001
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES) or isinstance(exc, PermissionError):
+                sandbox_blocked = True
+            else:
                 sqlite_checks["codex_state_5"] = False
+        except Exception:  # noqa: BLE001
+            sqlite_checks["codex_state_5"] = False
 
         agy_db = Path.home() / ".gemini" / "config" / "conversation_summaries.db"
-        if agy_db.is_file():
-            try:
+        try:
+            if agy_db.is_file():
                 c = sqlite_ro_backup(agy_db)
                 c.close()
                 sqlite_checks["agy_summaries"] = True
-            except Exception:  # noqa: BLE001
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES) or isinstance(exc, PermissionError):
+                sandbox_blocked = True
+            else:
                 sqlite_checks["agy_summaries"] = False
+        except Exception:  # noqa: BLE001
+            sqlite_checks["agy_summaries"] = False
 
         roots = resolve_git_roots(real_cwd)
         excl_path = _resolve_git_exclude_file(roots.worktree_root) if roots.is_git else None
@@ -1312,14 +1373,12 @@ class Orchestrator:
             if opts.auto_rollback_on_crash:
                 self.rollback(journal.port_uuid, force=True, restore_source=True)
                 return ExitCode.AUTO_ROLLED_BACK
-            if journal.source_disposition.mode in ("archive", "delete") and opts.interactive_tty and not opts.yes:
-                sys.stderr.write(
-                    f"Target CLI exited {returncode} after {elapsed:.1f}s. "
-                    f"Roll back source session {journal.source_disposition.session_id} now? [Y/n]: "
-                )
-                sys.stderr.flush()
+            if journal.source_disposition.mode in ("archive", "delete") and opts.interactive_tty:
                 try:
-                    ans = input().strip().lower()
+                    ans = input(
+                        f"Target CLI exited {returncode} after {elapsed:.1f}s. "
+                        f"Roll back source session {journal.source_disposition.session_id} now? [Y/n]: "
+                    ).strip().lower()
                 except EOFError:
                     ans = "n"
                 if ans in ("", "y", "yes"):

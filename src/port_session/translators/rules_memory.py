@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -174,16 +175,29 @@ def _resolve_codex_trust(
 ) -> bool:
     if opts.trust_target is False:
         return False
+    cached = getattr(tx, "_codex_trust_decision", None)
+    if isinstance(cached, bool):
+        return cached
+
     cfg_path = codex_home / "config.toml"
     wt_real = canonical_path(dst_roots.worktree_root)
     main_real = canonical_path(dst_roots.main_checkout_root)
+    existing_tl: str | None = None
     if cfg_path.is_file():
         doc = tomlkit.parse(cfg_path.read_text(encoding="utf-8"))
         proj = doc.get("projects")
         if isinstance(proj, dict) and isinstance(proj.get(wt_real), dict):
-            tl = proj[wt_real].get("trust_level")
-            if tl == "untrusted" and opts.trust_target is None and not opts.yes:
+            raw_tl = proj[wt_real].get("trust_level")
+            existing_tl = str(raw_tl) if raw_tl is not None else None
+            if existing_tl == "untrusted" and opts.trust_target is None and not opts.yes and not opts.interactive_tty:
+                setattr(tx, "_codex_trust_decision", False)
                 return False
+
+    if opts.trust_target is None and existing_tl != "trusted" and not opts.dry_run and opts.interactive_tty and not opts.yes:
+        ans = input(f"Grant Codex project trust to '{wt_real}' in {cfg_path}? [Y/n]: ").strip().lower()
+        if ans not in ("", "y", "yes"):
+            setattr(tx, "_codex_trust_decision", False)
+            return False
 
     paths_to_trust = [wt_real]
     if dst_roots.is_git and main_real != wt_real:
@@ -193,6 +207,7 @@ def _resolve_codex_trust(
         new_toml, tracked_keys = upsert_codex_project_trust(cfg_path, paths_to_trust)
         if tracked_keys:
             tx.apply_toml_merge(cfg_path, tracked_keys, new_toml, mode=0o600)
+    setattr(tx, "_codex_trust_decision", True)
     return True
 
 

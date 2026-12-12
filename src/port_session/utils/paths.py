@@ -395,8 +395,28 @@ def derive_port_ids(
 
 
 def ensure_dir_0700(path: Path) -> Path:
-    """Create directory (and parents) ensuring final leaf mode is 0700."""
+    """Create directory (and parents) ensuring newly created parents & .port_session trees are 0700."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists() and cur.parent != cur:
+        missing.append(cur)
+        cur = cur.parent
+
     path.mkdir(parents=True, exist_ok=True)
+    for d in reversed(missing):
+        os.chmod(d, 0o700)
+
+    anc = path
+    while anc.parent != anc:
+        if ".port_session" in anc.parts or anc.name in ("archives", "archived-sources"):
+            try:
+                os.chmod(anc, 0o700)
+            except OSError:
+                pass
+        else:
+            break
+        anc = anc.parent
+
     os.chmod(path, 0o700)
     return path
 

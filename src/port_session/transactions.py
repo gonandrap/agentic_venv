@@ -229,10 +229,21 @@ class TransactionManager:
         changed = False
         for d in reversed(missing):
             d.mkdir(parents=True, exist_ok=True)
+            if ".port_session" in d.parts:
+                os.chmod(d, 0o700)
             d_str = canonical_path(d)
             if d_str not in journal.created_dirs:
                 journal.created_dirs.append(d_str)
                 changed = True
+
+        anc = real_target
+        while anc.parent != anc and ".port_session" in anc.parts:
+            try:
+                os.chmod(anc, 0o700)
+            except OSError:
+                pass
+            anc = anc.parent
+
         if changed:
             self._flush()
 

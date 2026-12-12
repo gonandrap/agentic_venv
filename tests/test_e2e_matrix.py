@@ -799,7 +799,7 @@ def test_cli_bare_args_predispatch_and_interactive_tty_wizard(
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     answers = iter(["1", "codex", "keep", "new", "y"])
-    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers, "y"))
 
     launched_cmds: list[list[str]] = []
     real_run = subprocess.run
@@ -993,3 +993,339 @@ def test_supervised_launcher_cleans_pu_plugin_and_auto_rollbacks_fast_crash(
     assert out_crash["rolled_back"] is True
     assert not (hermetic_env["gemini_dir"] / "config" / "plugins" / pu_crash).exists()
     assert orig_claude_jsonl.is_file()
+
+
+def test_qa_c1_codex_dry_run_and_interactive_decline_preserve_source_session(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_qa_c1", "codex")
+    sid = _seed_vendor_session_and_home("codex", repo, hermetic_env)
+    codex_dir = hermetic_env["codex_dir"]
+    rollouts_before = list((codex_dir / "sessions").rglob(f"*{sid}*.jsonl"))
+    assert len(rollouts_before) == 1 and rollouts_before[0].is_file()
+
+    # 1. --dry-run with delete and archive MUST NOT delete or archive source Codex session
+    for disp in ("delete", "archive"):
+        rc = main(
+            ["port", "--from", "codex", "--to", "claude", "--cwd", str(repo), "--on-source", disp, "--dry-run", "--json"]
+        )
+        _ = capsys.readouterr()
+        assert rc == 0
+        assert rollouts_before[0].is_file(), f"dry-run with --on-source {disp} destroyed Codex rollout!"
+        conn = sqlite3.connect(str(codex_dir / "state_5.sqlite"))
+        row = conn.execute("SELECT archived FROM threads WHERE id = ?", (sid,)).fetchone()
+        conn.close()
+        assert row is not None and row[0] == 0
+
+    # 2. Interactive preflight decline ('n') with --on-source delete MUST leave source Codex session intact
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    rc_dec = main(
+        ["port", "--from", "codex", "--to", "claude", "--session", sid, "--cwd", str(repo), "--on-source", "delete"]
+    )
+    _ = capsys.readouterr()
+    assert rc_dec == 2
+    assert rollouts_before[0].is_file(), "declined interactive preflight destroyed Codex rollout!"
+
+
+def test_qa_c2_agy_validate_target_exempts_sh_wrapped_mcp_env_warning_only(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_qa_c2", "claude")
+    (repo / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "extremely-long-stdio-srv": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "@acme/mcp"],
+                        "env": {"LOG_LEVEL": "${LOG_LEVEL:-info}"},
+                    },
+                    "bridged-http": {
+                        "type": "http",
+                        "url": "https://mcp.acme.example/mcp",
+                        "headers": {"Authorization": "Bearer ${ACME_TOKEN}"},
+                    },
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    git_run(repo, "add", ".mcp.json")
+    git_run(repo, "commit", "-m", "add sh-wrapped mcp servers")
+    _seed_vendor_session_and_home("claude", repo, hermetic_env)
+
+    from port_session.translators.mcp_permissions import _shorten_mcp_name
+
+    short_stdio_name, _ = _shorten_mcp_name("extremely-long-stdio-srv")
+    seen_agy_args = tmp_path / "agy_validate_args.txt"
+    finding_json = json.dumps(
+        {
+            "findings": [
+                {
+                    "severity": "warning",
+                    "file": "mcp_config.json",
+                    "message": f'server "{short_stdio_name}": ${{LOG_LEVEL:-info}} is passed as is: MCP configs don\'t expand environment variables',
+                }
+            ]
+        }
+    )
+    json_payload_file = tmp_path / "agy_val_out.json"
+    json_payload_file.write_text(finding_json + "\n", encoding="utf-8")
+    _write_executable(
+        hermetic_env["mock_bin"] / "agy",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then echo "agy 1.5.29"; exit 0; fi\n'
+        'if [ "$1" = "plugin" ] && [ "$2" = "validate" ]; then\n'
+        f'  echo "$@" >> "{seen_agy_args}"\n'
+        '  for a in "$@"; do if [ "$a" = "--strict" ]; then exit 1; fi; done\n'
+        f'  cat "{json_payload_file}"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+    )
+
+    rc = main(
+        ["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--mcp-http-bridge", "--yes", "--json"]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0, f"expected sh-wrapped MCP warning exemption, got: {out}"
+    assert "--strict" not in seen_agy_args.read_text(encoding="utf-8")
+
+    # Real non-exempt warning on ps-* MUST still fail closed with exit 3
+    _write_executable(
+        hermetic_env["mock_bin"] / "agy",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then echo "agy 1.5.29"; exit 0; fi\n'
+        'if [ "$1" = "plugin" ] && [ "$2" = "validate" ]; then\n'
+        '  echo \'{"findings": [{"severity": "warning", "file": "hooks.json", "message": "unknown hook event BadEvent"}]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+    )
+    rc_fail = main(["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--yes", "--json"])
+    out_fail = json.loads(capsys.readouterr().out)
+    assert rc_fail == 3 and out_fail["error_code"] == "ERR_TARGET_VALIDATION_FAILED"
+
+
+def test_task7_c1_sandbox_eperm_doctor_and_port_and_port_session_home_env(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_eperm", "claude")
+    _seed_vendor_session_and_home("claude", repo, hermetic_env)
+
+    # 1. PORT_SESSION_HOME env var honored when set
+    custom_ph = tmp_path / "custom_ps_home"
+    monkeypatch.setenv("PORT_SESSION_HOME", str(custom_ph))
+    assert main(["doctor", "--cwd", str(repo), "--json"]) == 0
+    doc_ok = json.loads(capsys.readouterr().out)
+    assert Path(doc_ok["port_home"]["path"]) == Path(canonical_path(custom_ph))
+
+    # 2. Seatbelt EPERM on port_home returns Exit 2 ERR_SANDBOX_HOST_REQUIRED (never Exit 1!)
+    blocked_ph = tmp_path / "seatbelt_blocked_ps_home"
+    monkeypatch.setenv("PORT_SESSION_HOME", str(blocked_ph))
+    import port_session.orchestrator as orch_mod
+
+    orig_ensure = orch_mod.ensure_dir_0700
+
+    def _eperm_on_blocked(p: Path) -> Path:
+        if str(p).startswith(str(blocked_ph)):
+            raise PermissionError(1, "Operation not permitted", str(p))
+        return orig_ensure(p)
+
+    monkeypatch.setattr(orch_mod, "ensure_dir_0700", _eperm_on_blocked)
+
+    rc_doc = main(["doctor", "--cwd", str(repo), "--json"])
+    doc_err = json.loads(capsys.readouterr().out)
+    assert rc_doc == 2
+    assert doc_err["exit_code"] == 2
+    assert doc_err["error_code"] == "ERR_SANDBOX_HOST_REQUIRED"
+
+    rc_port = main(["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--yes", "--json"])
+    port_err = json.loads(capsys.readouterr().out)
+    assert rc_port == 2
+    assert port_err["exit_code"] == 2
+    assert port_err["error_code"] == "ERR_SANDBOX_HOST_REQUIRED"
+
+
+def test_qa_i1_recursive_0700_dirs_and_0600_patches_and_agy_backup_modes(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_qa_i1", "agy")
+    sid = _seed_vendor_session_and_home("agy", repo, hermetic_env)
+    brain_d = hermetic_env["gemini_dir"] / "antigravity-cli" / "brain" / sid
+    (brain_d / "scratch").mkdir(parents=True, exist_ok=True)
+    (brain_d / "scratch" / "note.md").write_text("scratch memory\n", encoding="utf-8")
+
+    rc = main(
+        [
+            "port",
+            "--from",
+            "agy",
+            "--to",
+            "codex",
+            "--cwd",
+            str(repo),
+            "--on-source",
+            "archive",
+            "--confirm-offline-agy-archive",
+            "--worktree",
+            "new",
+            "--trust-target",
+            "--yes",
+            "--json",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    archive_dir = Path(out["archive_dir"])
+    assert stat.S_IMODE((archive_dir / "patches" / "staged.patch").stat().st_mode) == 0o600
+    assert stat.S_IMODE((archive_dir / "patches" / "unstaged.patch").stat().st_mode) == 0o600
+
+    for root_tree in (hermetic_env["port_home"], Path(out["target"]["target_cwd"]) / ".port_session"):
+        assert stat.S_IMODE(root_tree.stat().st_mode) == 0o700
+        for dirpath, dirnames, filenames in os.walk(root_tree, followlinks=False):
+            d_mode = stat.S_IMODE(Path(dirpath).lstat().st_mode)
+            assert d_mode == 0o700, f"Expected 0700 on dir '{dirpath}', got {oct(d_mode)}"
+            for dn in dirnames:
+                dp = Path(dirpath) / dn
+                if not os.path.islink(dp):
+                    sub_mode = stat.S_IMODE(dp.lstat().st_mode)
+                    assert sub_mode == 0o700, f"Expected 0700 on subdir '{dp}', got {oct(sub_mode)}"
+            for fn in filenames:
+                fp = Path(dirpath) / fn
+                if os.path.islink(fp):
+                    continue
+                f_mode = stat.S_IMODE(fp.lstat().st_mode)
+                assert f_mode in (0o600, 0o700), f"Expected 0600/0700 on file '{fp}', got {oct(f_mode)}"
+
+
+def test_task7_i1_qa_i2_m1_m2_inspect_no_false_drift_plugin_mcp_count_and_no_env(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. M-1 & M-2: inspect <agy-session> counts plugin MCP servers & renders formatted text without --json
+    agy_repo = _seed_dirty_git_repo(tmp_path / "repo_agy_insp", "agy")
+    agy_sid = _seed_vendor_session_and_home("agy", agy_repo, hermetic_env)
+    assert main(["inspect", agy_sid, "--from", "agy", "--cwd", str(agy_repo), "--json"]) == 0
+    insp_agy = json.loads(capsys.readouterr().out)
+    assert insp_agy["environment_counts"]["mcp_servers"] >= 1
+
+    assert main(["inspect", agy_sid, "--from", "agy", "--cwd", str(agy_repo)]) == 0
+    human_insp = capsys.readouterr().out
+    assert not human_insp.lstrip().startswith("{") and agy_sid in human_insp
+
+    # 2. Task7 I-1 & QA I-2: zero false-positive drift.modified_files after claude->agy and claude->codex
+    cl_repo = _seed_dirty_git_repo(tmp_path / "repo_cl_drift", "claude")
+    (cl_repo / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash(pytest *)"]}}) + "\n",
+        encoding="utf-8",
+    )
+    git_run(cl_repo, "add", ".claude/settings.json")
+    git_run(cl_repo, "commit", "-m", "tier 4 settings")
+    _seed_vendor_session_and_home("claude", cl_repo, hermetic_env)
+
+    for dst in ("agy", "codex"):
+        assert main(["port", "--from", "claude", "--to", dst, "--cwd", str(cl_repo), "--trust-target", "--yes", "--json"]) == 0
+        p_out = json.loads(capsys.readouterr().out)
+        assert main(["inspect", p_out["port_id"], "--cwd", str(cl_repo), "--json"]) == 0
+        p_insp = json.loads(capsys.readouterr().out)
+        assert p_insp["drift"]["modified_files"] == [], f"False drift on claude->{dst}: {p_insp['drift']}"
+
+    # 3. --no-env --json preserves Tier-4 -> Tier-3 clamp while skipping environment_items
+    assert main(["port", "--from", "claude", "--to", "codex", "--cwd", str(cl_repo), "--no-env", "--yes", "--json"]) == 0
+    no_env_out = json.loads(capsys.readouterr().out)
+    assert no_env_out["environment_items"] == []
+    assert "WARN_DANGEROUS_PERMISSIONS_CLAMPED" in no_env_out["degradation_codes"]
+
+
+def test_task7_i2_i3_qa_i3_i4_crash_stderr_tty_prompts_ephemeral_wt_and_no_launch(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_ux", "claude")
+    sid = _seed_vendor_session_and_home("claude", repo, hermetic_env)
+
+    # 1. Task7 I-2: Non-JSON <5s crash prints [ERR_TARGET_EARLY_CRASH] on stderr & NEVER prints 'Ported ' on stdout
+    _write_executable(
+        hermetic_env["mock_bin"] / "agy",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then echo "agy 1.5.29"; exit 0; fi\n'
+        'if [ "$1" = "plugin" ] && [ "$2" = "validate" ]; then echo \'{"valid": true, "errors": []}\'; exit 0; fi\n'
+        "exit 1\n",
+    )
+    rc_crash = main(
+        ["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--on-source", "archive", "--auto-rollback-on-crash", "--launch", "--yes"]
+    )
+    cap_crash = capsys.readouterr()
+    assert rc_crash == 3
+    assert "[ERR_TARGET_EARLY_CRASH]" in cap_crash.err
+    assert "Ported " not in cap_crash.out
+
+    # 2. Task7 I-2 part 2: Interactive TTY with `-y` (preflight skipped) STILL prompts [Y/n] on <5s crash!
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    rc_tty_crash = main(
+        ["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--on-source", "archive", "--launch", "-y"]
+    )
+    _ = capsys.readouterr()
+    assert rc_tty_crash == 3
+    slug = encode_claude_project_slug(str(repo))
+    assert (hermetic_env["claude_dir"] / "projects" / slug / f"{sid}.jsonl").is_file()
+
+    # 3. Task7 I-3: TTY `--on-source keep --worktree in-place --yes` WITHOUT --force-inplace-with-keep blocks Exit 2
+    rc_ip_block = main(
+        ["port", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--on-source", "keep", "--worktree", "in-place", "--yes"]
+    )
+    cap_ip = capsys.readouterr()
+    assert rc_ip_block == 2 and "ERR_SHARED_WORKTREE_CONFIRM_REQUIRED" in cap_ip.err
+
+    # 4. QA I-4 & Task7 I-3: Interactive TTY prompts disposition, Codex trust, hook trust, closed box, & Resume command on --no-launch
+    prompts_seen: list[str] = []
+    # Answers: disposition='keep', worktree='new', preflight='y', codex project trust='y', codex hook trust='y'
+    tty_answers = iter(["keep", "new", "y", "y", "y"])
+
+    def _rec_input(prompt: str = "") -> str:
+        prompts_seen.append(prompt)
+        return next(tty_answers, "y")
+
+    monkeypatch.setattr("builtins.input", _rec_input)
+    rc_nl = main(["port", "--from", "claude", "--to", "codex", "--session", sid, "--cwd", str(repo), "--no-launch"])
+    cap_nl = capsys.readouterr()
+    assert rc_nl == 0
+    assert "Resume command:" in cap_nl.out
+    assert "│\n" in cap_nl.err  # Right-hand border on preflight box lines!
+    assert any("trust" in p.lower() for p in prompts_seen)
+    assert any("hook" in p.lower() for p in prompts_seen)
+
+    # 5. Ephemeral agy worktree Step 4 pre-selects 'new' on Enter when disposition is 'delete' + QA I-3 subdir exclude
+    ephem_wt = hermetic_env["gemini_dir"] / "antigravity-cli" / "worktrees" / "ephem-wt"
+    ephem_real = _seed_dirty_git_repo(ephem_wt, "claude")
+    ephem_sub = ephem_real / "src"
+    ephem_sid = _seed_vendor_session_and_home("claude", ephem_sub, hermetic_env)
+    wiz_answers = iter(["delete", "", "y", "y", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(wiz_answers, "y"))
+    rc_ephem = main(["port", "--from", "claude", "--to", "codex", "--session", ephem_sid, "--cwd", str(ephem_sub), "--no-launch"])
+    _ = capsys.readouterr()
+    assert rc_ephem == 0
+    excl_bytes = _git_raw(ephem_real, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+    excl_txt = Path(excl_bytes.decode("utf-8").strip()).read_text(encoding="utf-8")
+    assert "/src/.port_session/" in excl_txt

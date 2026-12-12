@@ -1036,7 +1036,21 @@ def translate_hooks(
         if not use_codex_wt_gate:
             exclude_rels.append("/.codex/hooks.json")
 
-        if opts.enable_ported_hooks is True or (opts.enable_ported_hooks is None and opts.yes):
+        enable_hooks = opts.enable_ported_hooks
+        if enable_hooks is None:
+            if not opts.dry_run and opts.interactive_tty and not opts.yes:
+                total_h = sum(len(grps) for grps in codex_hooks_by_ev.values())
+                try:
+                    h_ans = input(
+                        f"Enable {total_h} ported hook group(s) in Codex via --dangerously-bypass-hook-trust? [y/N]: "
+                    ).strip().lower()
+                except EOFError:
+                    h_ans = "n"
+                enable_hooks = h_ans in ("y", "yes")
+            else:
+                enable_hooks = bool(opts.yes)
+
+        if enable_hooks:
             res.cli_flags.append("--dangerously-bypass-hook-trust")
             res.warnings.append(
                 DiagnosticWarning(
@@ -1047,6 +1061,11 @@ def translate_hooks(
             )
 
     if exclude_rels:
-        _register_exclude_paths(str(dst_wt), opts.cwd_realpath, ids.port_id, exclude_rels, opts.commit_env, tx, opts.dry_run)
+        eff_target_cwd = (
+            tx.journal.workdir_realpath
+            if (tx.journal is not None and tx.journal.workdir_realpath)
+            else str(dst_wt)
+        )
+        _register_exclude_paths(str(dst_wt), eff_target_cwd, ids.port_id, exclude_rels, opts.commit_env, tx, opts.dry_run)
 
     return res

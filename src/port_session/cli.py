@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 from typing import Any, NoReturn, cast
 
 from port_session import __version__
+from port_session.git_ops import inspect_git_state
 from port_session.models import (
     DispositionMode,
     ExitCode,
@@ -148,16 +150,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _prompt_tty(prompt_text: str) -> str:
-    sys.stderr.write(prompt_text)
-    sys.stderr.flush()
     try:
-        return input().strip()
+        return input(prompt_text).strip()
     except EOFError as exc:
         raise PortSessionError(
             "ERR_USER_DECLINED",
             "Interactive wizard aborted on EOF.",
             ExitCode.PREFLIGHT_BLOCKED,
         ) from exc
+
+
+def _confirm_shared_worktree_tty() -> None:
+    ans = _prompt_tty(
+        "\n[WARN_SHARED_WORKTREE_CONFLICT_RISK] Sharing the working tree in-place while keeping the source "
+        "session risks concurrent edit conflicts. Confirm --worktree in-place? [y/N]: "
+    ).lower()
+    if ans not in ("y", "yes"):
+        raise PortSessionError(
+            "ERR_USER_DECLINED",
+            "Declined shared in-place worktree confirmation.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
 
 
 def _run_interactive_wizard(
@@ -249,7 +262,8 @@ def _run_interactive_wizard(
 
     # Step 4: Worktree Mode picker
     if not worktree_explicit:
-        rec_wt: WorktreeMode = "new" if cur.on_source == "keep" else "in-place"
+        is_ephem = inspect_git_state(cur.cwd_realpath).is_agy_ephemeral_worktree
+        rec_wt: WorktreeMode = "new" if (cur.on_source == "keep" or is_ephem) else "in-place"
         w_ans = _prompt_tty(f"\n[Step 4/5] Worktree mode [new/in-place/auto] (default: {rec_wt}): ").lower()
         wt_map: dict[str, WorktreeMode] = {
             "": rec_wt,
@@ -261,7 +275,8 @@ def _run_interactive_wizard(
         if w_ans not in wt_map:
             raise PortSessionError("ERR_INVALID_ARGUMENTS", f"Invalid worktree mode '{w_ans}'.", ExitCode.PREFLIGHT_BLOCKED)
         cur.worktree_mode = wt_map[w_ans]
-        if cur.worktree_mode == "in-place" and cur.on_source == "keep":
+        if cur.worktree_mode == "in-place" and cur.on_source == "keep" and not cur.force_inplace_with_keep:
+            _confirm_shared_worktree_tty()
             cur.force_inplace_with_keep = True
 
     # Step 5: Preflight Confirm box runs inside orch.port(cur)
@@ -333,8 +348,24 @@ def main(argv: list[str] | None = None) -> int:
             report = orch.inspect_target(ref=ns.ref, vendor=ns.vendor, cwd=raw_cwd)
             if ns.json_output:
                 sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            elif report.get("kind") == "port":
+                m_obj = report.get("manifest") or {}
+                drift_obj = report.get("drift") or {}
+                sys.stdout.write(
+                    f"Port {report.get('port_id')} ({report.get('port_uuid')})\n"
+                    f"  Direction : {m_obj.get('direction', 'unknown')} | Strategy: {m_obj.get('strategy_executed', 'unknown')}\n"
+                    f"  Drift     : {len(drift_obj.get('modified_files') or [])} modified file(s), worktree_dirty={drift_obj.get('worktree_dirty')}\n"
+                )
             else:
-                sys.stdout.write(json.dumps(report, indent=2) + "\n")
+                ec = report.get("environment_counts") or {}
+                liv = (report.get("liveness") or {}).get("status", "UNKNOWN")
+                sys.stdout.write(
+                    f"Session {report.get('vendor')}:{report.get('session_id')} [{liv}]\n"
+                    f"  Workspace : {report.get('cwd_realpath')}\n"
+                    f"  Turns     : {report.get('turns')} | Tasks: {report.get('tasks')}\n"
+                    f"  Env Items : rules={ec.get('rules', 0)}, memories={ec.get('memories', 0)}, "
+                    f"skills={ec.get('skills', 0)}, hooks={ec.get('hooks', 0)}, mcp_servers={ec.get('mcp_servers', 0)}\n"
+                )
             return int(ExitCode.SUCCESS)
 
         if sub == "rollback":
@@ -377,11 +408,18 @@ def main(argv: list[str] | None = None) -> int:
             raw_cwd = ns.cwd if ns.cwd is not None else os.getcwd()
             doc = orch.doctor(cwd=raw_cwd)
             if doc.get("sandbox_blocked"):
-                raise PortSessionError(
-                    "ERR_SANDBOX_HOST_REQUIRED",
-                    "Antigravity conversations directory is blocked by sandbox (EPERM); run on host.",
-                    ExitCode.PREFLIGHT_BLOCKED,
-                )
+                msg = "Host filesystem (~/.port_session or Antigravity conversations) is blocked by sandbox (EPERM); run on host."
+                sys.stderr.write(f"[ERR_SANDBOX_HOST_REQUIRED] {msg}\n")
+                if ns.json_output:
+                    err_doc = {
+                        **doc,
+                        "ok": False,
+                        "exit_code": int(ExitCode.PREFLIGHT_BLOCKED),
+                        "error_code": "ERR_SANDBOX_HOST_REQUIRED",
+                        "message": msg,
+                    }
+                    sys.stdout.write(json.dumps(err_doc, indent=2) + "\n")
+                return int(ExitCode.PREFLIGHT_BLOCKED)
             if ns.json_output:
                 sys.stdout.write(json.dumps(doc, indent=2) + "\n")
             else:
@@ -445,8 +483,21 @@ def main(argv: list[str] | None = None) -> int:
             interactive_tty=is_tty,
         )
 
-        if is_tty and not opts.dry_run and (opts.target_vendor is None or (opts.session_ref is None and not opts.yes)):
+        if is_tty and not opts.dry_run and not opts.yes and (
+            opts.target_vendor is None or opts.session_ref is None or not opts.on_source_explicit
+        ):
             opts = _run_interactive_wizard(orch, opts, worktree_explicit=wt_explicit)
+
+        if (
+            is_tty
+            and not opts.dry_run
+            and not opts.yes
+            and opts.worktree_mode == "in-place"
+            and opts.on_source == "keep"
+            and not opts.force_inplace_with_keep
+        ):
+            _confirm_shared_worktree_tty()
+            opts = opts.model_copy(update={"force_inplace_with_keep": True})
 
         res = orch.port(opts)
         if opts.json_output:
@@ -455,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(
                 f"Ported {res.manifest.direction} ({res.manifest.port_id}) -> {res.manifest.target.get('target_cwd')}\n"
             )
+            if opts.no_launch and res.launch_argv:
+                sys.stdout.write(f"Resume command: {shlex.join(res.launch_argv)}\n")
         return int(res.exit_code)
 
     except SystemExit as sys_exc:

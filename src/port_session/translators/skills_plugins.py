@@ -602,6 +602,11 @@ def compile_skills_subagents_plugins(
             res.agy_plugin_ids.append(ids.port_id)
 
     if exclude_rels:
-        _register_exclude_paths(str(dst_wt), opts.cwd_realpath, ids.port_id, exclude_rels, opts.commit_env, tx, opts.dry_run)
+        eff_target_cwd = (
+            tx.journal.workdir_realpath
+            if (tx.journal is not None and tx.journal.workdir_realpath)
+            else str(dst_wt)
+        )
+        _register_exclude_paths(str(dst_wt), eff_target_cwd, ids.port_id, exclude_rels, opts.commit_env, tx, opts.dry_run)
 
     return res
