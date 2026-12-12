@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import io
+import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from agentic_venv.models import (
+    AgenticVenvError,
     DiagnosticWarning,
     ExitCode,
+    GitBundleMeta,
     GitWorktreeState,
     LivenessReport,
     PortIds,
@@ -30,6 +37,7 @@ from agentic_venv.utils.paths import (
     git_exclude_upsert,
     resolve_git_roots,
 )
+from agentic_venv.utils.redact import is_high_entropy_secret_candidate, scrub_text
 
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
@@ -60,6 +68,8 @@ _HARD_DENYLIST_DIRS: frozenset[str] = frozenset(
         "vendor",
         ".worktrees",
         ".port_session",
+        ".agentic_venv",
+        ".superpowers",
         ".git",
     }
 )
@@ -140,12 +150,47 @@ def _is_agy_ephemeral_path(real_path: str) -> bool:
     return False
 
 
+def _normalize_rel_path(rel: str) -> str:
+    clean = rel.strip().replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.strip("/")
+    return clean
+
+
 def _is_internal_port_relpath(rel: str) -> bool:
-    clean = rel.strip("/").replace("\\", "/")
+    clean = _normalize_rel_path(rel)
     if not clean:
         return False
     parts = clean.split("/")
-    return ".worktrees" in parts or ".port_session" in parts
+    return (
+        ".worktrees" in parts
+        or ".port_session" in parts
+        or ".agentic_venv" in parts
+        or ".superpowers" in parts
+    )
+
+
+def _normalize_exclude_set(exclude_rel_paths: set[str] | None) -> set[str]:
+    out: set[str] = {".agentic_venv", ".port_session", ".worktrees", ".superpowers"}
+    if exclude_rel_paths:
+        for raw in exclude_rel_paths:
+            norm = _normalize_rel_path(raw)
+            if norm:
+                out.add(norm)
+    return out
+
+
+def _is_excluded_relpath(rel: str, norm_excludes: set[str]) -> bool:
+    clean = _normalize_rel_path(rel)
+    if not clean:
+        return False
+    if _is_internal_port_relpath(clean):
+        return True
+    for ex in norm_excludes:
+        if clean == ex or clean.startswith(ex + "/"):
+            return True
+    return False
 
 
 def _parse_submodule_statuses(wt_root: str) -> dict[str, str]:
@@ -794,8 +839,13 @@ def _replay_dirty_state_steps_2_to_6(
         )
 
 
-def _append_porcelain_canonical_bytes(wt_root: str, hasher: Any, prefix: str = "") -> None:
-    st_proc = _run_git(wt_root, "status", "--porcelain=v2", "-z", text=False)
+def _append_porcelain_canonical_bytes(
+    wt_root: str,
+    hasher: Any,
+    prefix: str = "",
+    norm_excludes: set[str] | None = None,
+) -> None:
+    st_proc = _run_git(wt_root, "status", "--porcelain=v2", "-z", "-uall", text=False)
     if st_proc.returncode != 0:
         raise PortSessionError(
             "ERR_WORKTREE_CLONE_MISMATCH",
@@ -803,9 +853,10 @@ def _append_porcelain_canonical_bytes(wt_root: str, hasher: Any, prefix: str = "
             ExitCode.AUTO_ROLLED_BACK,
         )
 
+    excl = norm_excludes if norm_excludes is not None else _normalize_exclude_set(None)
     hasher.update(f"WT:{prefix}\0".encode("utf-8"))
     for raw_rec, rec_paths in _iter_porcelain_v2_records(st_proc.stdout):
-        if rec_paths and any(_is_internal_port_relpath(p) for p in rec_paths):
+        if rec_paths and any(_is_excluded_relpath(f"{prefix}{p}", excl) for p in rec_paths):
             continue
         hasher.update(raw_rec)
 
@@ -819,14 +870,20 @@ def _append_porcelain_canonical_bytes(wt_root: str, hasher: Any, prefix: str = "
                 sm_head_p = _run_git(sm_dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
                 sm_sha = sm_head_p.stdout.strip() if sm_head_p.returncode == 0 else "UNBORN"
                 hasher.update(f"SM_HEAD:{prefix}{sm_rel}={sm_sha}\0".encode("utf-8"))
-                _append_porcelain_canonical_bytes(str(sm_dir), hasher, prefix=f"{prefix}{sm_rel}/")
+                _append_porcelain_canonical_bytes(
+                    str(sm_dir),
+                    hasher,
+                    prefix=f"{prefix}{sm_rel}/",
+                    norm_excludes=excl,
+                )
 
 
-def compute_porcelain_v2_digest(wt_root: str) -> str:
+def compute_porcelain_v2_digest(wt_root: str, exclude_rel_paths: set[str] | None = None) -> str:
     """Compute SHA-256 of filtered `git status --porcelain=v2 -z` (including initialized submodules)."""
     real_wt = canonical_path(wt_root)
     hasher = hashlib.sha256()
-    _append_porcelain_canonical_bytes(real_wt, hasher)
+    norm_excludes = _normalize_exclude_set(exclude_rel_paths)
+    _append_porcelain_canonical_bytes(real_wt, hasher, norm_excludes=norm_excludes)
     return hasher.hexdigest()
 
 
@@ -1119,3 +1176,663 @@ def teardown_worktree_on_rollback(journal: RollbackJournalV2, force: bool = Fals
     if wt_info.is_git and wt_info.created_branch and wt_info.main_checkout_root:
         if os.path.isdir(wt_info.main_checkout_root):
             _run_git(wt_info.main_checkout_root, "branch", "-D", wt_info.created_branch)
+
+
+_ENV_LINE_RE = re.compile(r"^([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)(.*)$")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|"
+    r"SIGNING_?KEY|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|WEBHOOK_URL|BEARER|SESSION_KEY|"
+    r"OPENAI_KEY|ANTHROPIC_KEY|GEMINI_KEY|STRIPE_KEY|SUPABASE_KEY|ENCRYPTION_KEY|MASTER_KEY|HMAC_KEY)(?:_|$)"
+)
+_SAFE_ENV_KEY_SUFFIX_RE = re.compile(
+    r"(?i)_(?:COUNT|BUDGET|LIMIT|MAX|MIN|HEADER|PATH|FILE|DIR|ENABLED|TIMEOUT|TTL|PORT|HOST|REGION|MODE)$"
+)
+_KNOWN_SECRET_PREFIXES = (
+    "sk-ant-",
+    "sk-proj-",
+    "sk-svcacct-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AIza",
+    "ya29.",
+    "AKIA",
+    "ASIA",
+    "xoxb-",
+    "xoxp-",
+)
+
+
+def _split_dotenv_rhs(rhs: str) -> tuple[str, str, str]:
+    """Return (raw_value_expr, unquoted_value, trailing_comment_or_ws)."""
+    s = rhs.rstrip("\r\n")
+    if not s.strip():
+        return "", "", s
+    lead_ws_len = len(s) - len(s.lstrip(" \t"))
+    body = s[lead_ws_len:]
+    if body.startswith(('"', "'")):
+        q = body[0]
+        idx = 1
+        escaped = False
+        while idx < len(body):
+            ch = body[idx]
+            if q == '"' and ch == "\\" and not escaped:
+                escaped = True
+                idx += 1
+                continue
+            escaped = False
+            if ch == q:
+                raw_expr = s[: lead_ws_len + idx + 1]
+                unquoted = body[1:idx]
+                trailing = body[idx + 1 :]
+                return raw_expr, unquoted, trailing
+            idx += 1
+        return s, body[1:], ""
+
+    # Unquoted value: inline `#` preceded by whitespace starts a comment
+    m_comment = re.search(r"[ \t]+#", body)
+    if m_comment:
+        val_part = body[: m_comment.start()]
+        trailing = body[m_comment.start() :]
+        return s[:lead_ws_len] + val_part, val_part.strip(), trailing
+    return s.rstrip(" \t"), body.strip(), s[len(s.rstrip(" \t")) :]
+
+
+def _is_secret_dotenv_entry(key: str, val: str) -> bool:
+    if not val or val == "<SET_ME>":
+        return False
+    if val.startswith(("${", "$")) and " " not in val:
+        return False
+    low = val.lower()
+    if low in ("true", "false", "null", "none", "0", "1", "development", "production", "test", "localhost"):
+        return False
+    if val.isdigit():
+        return False
+    if val.startswith(_KNOWN_SECRET_PREFIXES) and val != "AKIAIOSFODNN7EXAMPLE":
+        return True
+    if scrub_text(val)[1] > 0 or scrub_text(f"{key}={val}")[1] > 0:
+        return True
+    if is_high_entropy_secret_candidate(val):
+        return True
+    if _SECRET_ENV_KEY_RE.search(key) and not _SAFE_ENV_KEY_SUFFIX_RE.search(key):
+        return True
+    if key.upper().endswith("_KEY") and not key.upper().endswith(
+        ("_PUBLIC_KEY", "SORT_KEY", "PRIMARY_KEY", "CACHE_KEY", "ROUTING_KEY", "PARTITION_KEY")
+    ) and not _SAFE_ENV_KEY_SUFFIX_RE.search(key):
+        return True
+    return False
+
+
+def scrub_dotenv_to_template(raw_env_text: str) -> tuple[str, list[str]]:
+    """Replace non-empty secret-like or high-entropy .env values with `<SET_ME>`."""
+    if not raw_env_text:
+        return raw_env_text, []
+
+    placeholder_keys: list[str] = []
+    seen_keys: set[str] = set()
+    out_lines: list[str] = []
+    lines = raw_env_text.splitlines(keepends=True)
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        stripped_nl = line[: len(line) - len(nl)] if nl else line
+        m = _ENV_LINE_RE.match(stripped_nl)
+        if not m:
+            out_lines.append(line)
+            idx += 1
+            continue
+
+        prefix, key, eq, rhs = m.group(1), m.group(2), m.group(3), m.group(4)
+        # Handle multiline quoted values (e.g. PEM private keys)
+        rhs_l = rhs.lstrip(" \t")
+        if rhs_l.startswith(('"', "'")):
+            q = rhs_l[0]
+            if rhs_l.count(q) < 2 and idx + 1 < len(lines):
+                accum = [rhs]
+                idx += 1
+                while idx < len(lines):
+                    nxt = lines[idx]
+                    accum.append(nxt)
+                    if q in nxt:
+                        break
+                    idx += 1
+                joined_val = "\n".join(accum)
+                if _is_secret_dotenv_entry(key, joined_val) or "PRIVATE KEY" in joined_val:
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        placeholder_keys.append(key)
+                    out_lines.append(f"{prefix}{key}{eq}<SET_ME>{nl or chr(10)}")
+                else:
+                    out_lines.append(line + "".join(accum[1:]))
+                idx += 1
+                continue
+
+        _, unquoted, trailing = _split_dotenv_rhs(rhs)
+        if unquoted == "<SET_ME>":
+            if key not in seen_keys:
+                seen_keys.add(key)
+                placeholder_keys.append(key)
+            out_lines.append(line)
+        elif _is_secret_dotenv_entry(key, unquoted):
+            if key not in seen_keys:
+                seen_keys.add(key)
+                placeholder_keys.append(key)
+            out_lines.append(f"{prefix}{key}{eq}<SET_ME>{trailing}{nl}")
+        else:
+            out_lines.append(line)
+        idx += 1
+
+    return "".join(out_lines), placeholder_keys
+
+
+def merge_dotenv_template(template_text: str, existing_env_path: Path | None) -> str:
+    """Restore existing local values on keys whose template value is `<SET_ME>`."""
+    if existing_env_path is None or not existing_env_path.is_file():
+        return template_text
+    try:
+        existing_raw = existing_env_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return template_text
+
+    local_values: dict[str, str] = {}
+    for raw_line in existing_raw.splitlines():
+        m = _ENV_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        key, rhs = m.group(2), m.group(4)
+        raw_expr, unquoted, _ = _split_dotenv_rhs(rhs)
+        if unquoted and unquoted != "<SET_ME>":
+            local_values[key] = raw_expr.lstrip(" \t")
+
+    if not local_values:
+        return template_text
+
+    merged_lines: list[str] = []
+    for line in template_text.splitlines(keepends=True):
+        nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        stripped_nl = line[: len(line) - len(nl)] if nl else line
+        m = _ENV_LINE_RE.match(stripped_nl)
+        if not m:
+            merged_lines.append(line)
+            continue
+        prefix, key, eq, rhs = m.group(1), m.group(2), m.group(3), m.group(4)
+        _, unquoted, trailing = _split_dotenv_rhs(rhs)
+        if unquoted == "<SET_ME>" and key in local_values:
+            merged_lines.append(f"{prefix}{key}{eq}{local_values[key]}{trailing}{nl}")
+        else:
+            merged_lines.append(line)
+    return "".join(merged_lines)
+
+
+def _is_dotenv_filename(basename: str) -> bool:
+    if basename == ".env":
+        return True
+    if basename.startswith(".env.") and not basename.endswith((".example", ".sample", ".template")):
+        return True
+    return False
+
+
+def _resolve_origin_merge_base(wt: str, branch: str | None) -> str | None:
+    candidates: list[str] = []
+    up_proc = _run_git(wt, "rev-parse", "--symbolic-full-name", "@{upstream}")
+    if up_proc.returncode == 0:
+        up_ref = up_proc.stdout.strip()
+        if up_ref.startswith("refs/remotes/origin/"):
+            candidates.append(up_ref)
+    if branch:
+        candidates.append(f"refs/remotes/origin/{branch}")
+    oh_proc = _run_git(wt, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if oh_proc.returncode == 0 and oh_proc.stdout.strip():
+        candidates.append(oh_proc.stdout.strip())
+    candidates.extend(["refs/remotes/origin/main", "refs/remotes/origin/master"])
+
+    fer_proc = _run_git(wt, "for-each-ref", "--format=%(refname)", "refs/remotes/origin")
+    if fer_proc.returncode == 0:
+        for line in fer_proc.stdout.splitlines():
+            r = line.strip()
+            if r and r != "refs/remotes/origin/HEAD":
+                candidates.append(r)
+
+    seen: set[str] = set()
+    for ref in candidates:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        ver = _run_git(wt, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        if ver.returncode != 0:
+            continue
+        mb = _run_git(wt, "merge-base", ref, "HEAD")
+        if mb.returncode == 0 and mb.stdout.strip():
+            return mb.stdout.strip()
+    return None
+
+
+def _build_git_exclude_pathspecs(norm_excludes: set[str]) -> list[str]:
+    return [".", *[f":(exclude,literal){ex}" for ex in sorted(norm_excludes)]]
+
+
+def pack_git_content(
+    workdir: str,
+    out_dir: Path,
+    exclude_rel_paths: set[str] | None = None,
+    redact_secrets: bool = True,
+) -> GitBundleMeta:
+    """Pack unpushed git commits, staged/unstaged binary diffs, untracked files, and scrubbed .env* templates."""
+    ensure_dir_0700(out_dir)
+    real_workdir = canonical_path(workdir)
+    roots = resolve_git_roots(real_workdir)
+    if not roots.is_git:
+        empty_meta = GitBundleMeta()
+        atomic_write_0600(out_dir / "git_meta.json", empty_meta.model_dump_json(indent=2) + "\n")
+        return empty_meta
+
+    wt = roots.worktree_root
+    norm_excludes = _normalize_exclude_set(exclude_rel_paths)
+
+    orig_proc = _run_git(wt, "remote", "get-url", "origin")
+    origin_url = orig_proc.stdout.strip() if orig_proc.returncode == 0 and orig_proc.stdout.strip() else None
+
+    br_proc = _run_git(wt, "symbolic-ref", "--quiet", "--short", "HEAD")
+    branch = br_proc.stdout.strip() if br_proc.returncode == 0 and br_proc.stdout.strip() else None
+
+    head_proc = _run_git(wt, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 and head_proc.stdout.strip() else None
+
+    merge_base_sha: str | None = None
+    has_bundle = False
+    bundle_is_full_clone = False
+    bundle_path = out_dir / "unpushed.bundle"
+
+    if head_sha:
+        if origin_url:
+            merge_base_sha = _resolve_origin_merge_base(wt, branch)
+        if origin_url and merge_base_sha:
+            if merge_base_sha != head_sha:
+                b_proc = _run_git(wt, "bundle", "create", str(bundle_path), f"{merge_base_sha}..HEAD")
+                if b_proc.returncode != 0:
+                    raise AgenticVenvError(
+                        "ERR_GIT_BUNDLE_FAILED",
+                        f"git bundle create failed: {b_proc.stderr}",
+                        ExitCode.INTERNAL_ERROR,
+                    )
+                os.chmod(bundle_path, 0o600)
+                has_bundle = True
+                bundle_is_full_clone = False
+        else:
+            b_proc = _run_git(wt, "bundle", "create", str(bundle_path), "--all", "HEAD")
+            if b_proc.returncode != 0:
+                raise AgenticVenvError(
+                    "ERR_GIT_BUNDLE_FAILED",
+                    f"git bundle create --all failed: {b_proc.stderr}",
+                    ExitCode.INTERNAL_ERROR,
+                )
+            os.chmod(bundle_path, 0o600)
+            has_bundle = True
+            bundle_is_full_clone = True
+
+    diff_base = "HEAD" if head_sha else EMPTY_TREE_SHA
+    pathspecs = _build_git_exclude_pathspecs(norm_excludes)
+
+    staged_proc = _run_git(
+        wt, "diff", "--cached", "--no-renames", "--binary", "--no-ext-diff", "--no-textconv",
+        "--full-index", diff_base, "--", *pathspecs, text=False,
+    )
+    if staged_proc.returncode != 0:
+        raise AgenticVenvError(
+            "ERR_GIT_DIFF_FAILED",
+            f"git diff --cached failed: {staged_proc.stderr.decode('utf-8', 'replace')}",
+            ExitCode.INTERNAL_ERROR,
+        )
+    atomic_write_0600(out_dir / "staged.patch", staged_proc.stdout)
+
+    unstaged_proc = _run_git(
+        wt, "diff", "--ignore-submodules=all", "--no-renames", "--binary", "--no-ext-diff",
+        "--no-textconv", "--full-index", "--", *pathspecs, text=False,
+    )
+    if unstaged_proc.returncode != 0:
+        raise AgenticVenvError(
+            "ERR_GIT_DIFF_FAILED",
+            f"git diff failed: {unstaged_proc.stderr.decode('utf-8', 'replace')}",
+            ExitCode.INTERNAL_ERROR,
+        )
+    atomic_write_0600(out_dir / "unstaged.patch", unstaged_proc.stdout)
+
+    env_template_files: dict[str, str] = {}
+    tar_rel_paths: set[str] = set()
+
+    others_proc = _run_git(wt, "ls-files", "--others", "--exclude-standard", "-z", text=False)
+    for rel_b in others_proc.stdout.split(b"\0"):
+        if not rel_b:
+            continue
+        rel_posix = _normalize_rel_path(rel_b.decode("utf-8", "surrogateescape"))
+        if not rel_posix or _is_excluded_relpath(rel_posix, norm_excludes):
+            continue
+        bname = PurePosixPath(rel_posix).name
+        if _is_dotenv_filename(bname) and redact_secrets:
+            src_env = Path(wt) / rel_posix
+            if src_env.is_file():
+                tpl, _ = scrub_dotenv_to_template(src_env.read_text(encoding="utf-8", errors="replace"))
+                env_template_files[rel_posix] = tpl
+        else:
+            tar_rel_paths.add(rel_posix)
+
+    ign_proc = _run_git(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", text=False)
+    for rel_b in ign_proc.stdout.split(b"\0"):
+        if not rel_b:
+            continue
+        rel_posix = _normalize_rel_path(rel_b.decode("utf-8", "surrogateescape"))
+        if not rel_posix or _is_hard_denylisted(rel_posix) or _is_excluded_relpath(rel_posix, norm_excludes):
+            continue
+        bname = PurePosixPath(rel_posix).name
+        if _is_dotenv_filename(bname):
+            src_env = Path(wt) / rel_posix
+            if src_env.is_file():
+                if redact_secrets:
+                    tpl, _ = scrub_dotenv_to_template(src_env.read_text(encoding="utf-8", errors="replace"))
+                    env_template_files[rel_posix] = tpl
+                else:
+                    tar_rel_paths.add(rel_posix)
+
+    untracked_tar = out_dir / "untracked.tar"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rel_posix in sorted(tar_rel_paths):
+            src_p = Path(wt) / rel_posix
+            if not os.path.lexists(src_p) or os.path.isdir(src_p):
+                continue
+            lst = src_p.lstat()
+            info = tarfile.TarInfo(name=rel_posix)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = 0
+            if stat.S_ISLNK(lst.st_mode):
+                info.type = tarfile.SYMTYPE
+                info.linkname = os.readlink(src_p)
+                info.mode = 0o777
+                tf.addfile(info)
+            elif stat.S_ISREG(lst.st_mode):
+                raw_data = src_p.read_bytes()
+                info.type = tarfile.REGTYPE
+                info.size = len(raw_data)
+                info.mode = 0o755 if (lst.st_mode & stat.S_IXUSR) else 0o644
+                tf.addfile(info, io.BytesIO(raw_data))
+    atomic_write_0600(untracked_tar, buf.getvalue())
+
+    porcelain_digest = compute_porcelain_v2_digest(wt, exclude_rel_paths=norm_excludes)
+    meta = GitBundleMeta(
+        origin_url=origin_url,
+        branch=branch,
+        head_sha=head_sha,
+        merge_base_sha=merge_base_sha,
+        has_bundle=has_bundle,
+        bundle_is_full_clone=bundle_is_full_clone,
+        porcelain_v2_digest=porcelain_digest,
+        env_template_files=dict(sorted(env_template_files.items())),
+    )
+    atomic_write_0600(out_dir / "git_meta.json", meta.model_dump_json(indent=2) + "\n")
+    return meta
+
+
+def _validate_rel_member_name(raw_name: str) -> str:
+    if not raw_name or raw_name.startswith(("/", "\\")):
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Unsafe tar member path '{raw_name}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    posix_p = PurePosixPath(raw_name.replace("\\", "/"))
+    if ".." in posix_p.parts or (posix_p.parts and ":" in posix_p.parts[0]):
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Path traversal in tar member '{raw_name}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    return _normalize_rel_path(raw_name)
+
+
+def _extract_untracked_tar_safe(tar_path: Path, target_dir: Path) -> None:
+    if not tar_path.is_file() or tar_path.stat().st_size == 0:
+        return
+    real_root = Path(canonical_path(target_dir))
+    with tarfile.open(tar_path, mode="r:*") as tf:
+        members = tf.getmembers()
+        for m in members:
+            rel = _validate_rel_member_name(m.name)
+            if not rel:
+                continue
+            if not (m.isfile() or m.isdir() or m.issym()):
+                raise AgenticVenvError(
+                    "ERR_ARCHIVE_UNSAFE_MEMBER",
+                    f"Unsupported tar member type in untracked.tar: '{m.name}'.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            if m.issym():
+                if m.linkname.startswith("/") or ".." in PurePosixPath(m.linkname).parts:
+                    raise AgenticVenvError(
+                        "ERR_ARCHIVE_UNSAFE_MEMBER",
+                        f"Unsafe symlink target '{m.linkname}' for '{m.name}'.",
+                        ExitCode.PREFLIGHT_BLOCKED,
+                    )
+        for m in members:
+            rel = _validate_rel_member_name(m.name)
+            if not rel:
+                continue
+            dst = real_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(dst):
+                if os.path.isdir(dst) and not os.path.islink(dst):
+                    shutil.rmtree(dst)
+                else:
+                    os.unlink(dst)
+            if m.isdir():
+                dst.mkdir(parents=True, exist_ok=True)
+            elif m.issym():
+                os.symlink(m.linkname, dst)
+            elif m.isfile():
+                fh = tf.extractfile(m)
+                data = fh.read() if fh is not None else b""
+                dst.write_bytes(data)
+                os.chmod(dst, 0o755 if (m.mode & stat.S_IXUSR) else 0o644)
+
+
+def unpack_git_content(
+    git_dir: Path,
+    target_dir: Path,
+    clone_if_missing: bool = False,
+    preserve_existing_env_secrets: bool = True,
+) -> GitBundleMeta:
+    """Clone/fetch git bundle, reset to head_sha on branch, replay dirty patches, and merge .env* templates."""
+    meta_file = git_dir / "git_meta.json"
+    if not meta_file.is_file():
+        raise AgenticVenvError(
+            "ERR_GIT_UNPACK_FAILED",
+            f"Missing git_meta.json in '{git_dir}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    meta = GitBundleMeta.model_validate_json(meta_file.read_text(encoding="utf-8"))
+    bundle_path = git_dir / "unpushed.bundle"
+
+    with tempfile.TemporaryDirectory(prefix="avenv-git-") as tmp_root_s:
+        tmp_root = Path(tmp_root_s)
+        saved_envs: dict[str, Path] = {}
+        if preserve_existing_env_secrets and target_dir.is_dir():
+            for rel_env in meta.env_template_files:
+                safe_rel = _validate_rel_member_name(rel_env)
+                cand_env = target_dir / safe_rel
+                if cand_env.is_file():
+                    bak = tmp_root / "saved_env" / safe_rel
+                    bak.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cand_env, bak)
+                    saved_envs[safe_rel] = bak
+
+        is_target_git = target_dir.is_dir() and (target_dir / ".git").exists() and resolve_git_roots(str(target_dir)).is_git
+        if not is_target_git:
+            if not clone_if_missing:
+                if meta.head_sha is None and not meta.has_bundle and not meta.origin_url:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    _extract_untracked_tar_safe(git_dir / "untracked.tar", target_dir)
+                    for rel_env, tpl_text in sorted(meta.env_template_files.items()):
+                        safe_rel = _validate_rel_member_name(rel_env)
+                        merged = merge_dotenv_template(tpl_text, saved_envs.get(safe_rel))
+                        atomic_write_0600(target_dir / safe_rel, merged)
+                    return meta
+                raise AgenticVenvError(
+                    "ERR_GIT_REPO_MISSING",
+                    f"Target directory '{target_dir}' is not a Git repository and clone_if_missing=False.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+
+            tmp_clone = tmp_root / "clone"
+            cloned_ok = False
+            cloned_from_bundle = False
+            if meta.origin_url and not meta.bundle_is_full_clone:
+                cl = subprocess.run(
+                    ["git", "-c", "protocol.file.allow=always", "clone", meta.origin_url, str(tmp_clone)],
+                    env=_git_env(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                cloned_ok = cl.returncode == 0
+                if not cloned_ok and tmp_clone.exists():
+                    shutil.rmtree(tmp_clone, ignore_errors=True)
+
+            if not cloned_ok and meta.origin_url and meta.bundle_is_full_clone:
+                cl = subprocess.run(
+                    ["git", "-c", "protocol.file.allow=always", "clone", meta.origin_url, str(tmp_clone)],
+                    env=_git_env(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                cloned_ok = cl.returncode == 0
+                if not cloned_ok and tmp_clone.exists():
+                    shutil.rmtree(tmp_clone, ignore_errors=True)
+
+            if not cloned_ok and meta.has_bundle and bundle_path.is_file():
+                cl_b = subprocess.run(
+                    ["git", "-c", "protocol.file.allow=always", "clone", str(bundle_path), str(tmp_clone)],
+                    env=_git_env(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if cl_b.returncode != 0:
+                    raise AgenticVenvError(
+                        "ERR_GIT_UNPACK_FAILED",
+                        f"Failed cloning git bundle '{bundle_path}': {cl_b.stderr}",
+                        ExitCode.PREFLIGHT_BLOCKED,
+                    )
+                cloned_ok = True
+                cloned_from_bundle = True
+
+            if not cloned_ok:
+                tmp_clone.mkdir(parents=True, exist_ok=True)
+                init_br = meta.branch or "main"
+                _run_git(tmp_clone, "init", "-b", init_br, check=True)
+                if meta.origin_url:
+                    _run_git(tmp_clone, "remote", "add", "origin", meta.origin_url, check=True)
+            elif cloned_from_bundle:
+                if meta.origin_url:
+                    _run_git(tmp_clone, "remote", "set-url", "origin", meta.origin_url)
+                else:
+                    _run_git(tmp_clone, "remote", "remove", "origin")
+
+            if not target_dir.exists():
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(tmp_clone), str(target_dir))
+            else:
+                shutil.move(str(tmp_clone / ".git"), str(target_dir / ".git"))
+
+        real_target = canonical_path(target_dir)
+        if meta.head_sha:
+            has_head = _run_git(real_target, "cat-file", "-e", f"{meta.head_sha}^{{commit}}")
+            if has_head.returncode != 0 and meta.has_bundle and bundle_path.is_file():
+                subprocess.run(
+                    ["git", "-C", real_target, "-c", "protocol.file.allow=always", "fetch", str(bundle_path), "HEAD"],
+                    env=_git_env(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            has_head = _run_git(real_target, "cat-file", "-e", f"{meta.head_sha}^{{commit}}")
+            if has_head.returncode != 0 and meta.origin_url:
+                subprocess.run(
+                    ["git", "-C", real_target, "-c", "protocol.file.allow=always", "fetch", "origin"],
+                    env=_git_env(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if meta.has_bundle and bundle_path.is_file():
+                    subprocess.run(
+                        ["git", "-C", real_target, "-c", "protocol.file.allow=always", "fetch", str(bundle_path), "HEAD"],
+                        env=_git_env(),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+            if _run_git(real_target, "cat-file", "-e", f"{meta.head_sha}^{{commit}}").returncode != 0:
+                raise AgenticVenvError(
+                    "ERR_GIT_UNPACK_FAILED",
+                    f"Target repository missing required commit {meta.head_sha}.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+
+            if meta.branch:
+                _run_git(real_target, "checkout", "-f", "-B", meta.branch, meta.head_sha, check=True)
+            else:
+                _run_git(real_target, "checkout", "-f", "--detach", meta.head_sha, check=True)
+            _run_git(real_target, "reset", "--hard", meta.head_sha, check=True)
+
+        _run_git(
+            real_target, "clean", "-fd",
+            "-e", ".agentic_venv", "-e", ".port_session", "-e", ".worktrees", "-e", ".superpowers",
+            "-e", ".env", "-e", ".env.*",
+        )
+
+        diff_base = "HEAD" if meta.head_sha else EMPTY_TREE_SHA
+        staged_patch = git_dir / "staged.patch"
+        if staged_patch.is_file() and staged_patch.stat().st_size > 0:
+            ap_s = _run_git(real_target, "apply", "--cached", "--binary", "--whitespace=nowarn", str(staged_patch), text=False)
+            if ap_s.returncode != 0:
+                raise AgenticVenvError(
+                    "ERR_GIT_UNPACK_FAILED",
+                    f"Failed applying staged.patch: {ap_s.stderr.decode('utf-8', 'replace')}",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            del_p = _run_git(
+                real_target, "diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", diff_base, text=False,
+            )
+            t_path = Path(real_target)
+            for rel_b in del_p.stdout.split(b"\0"):
+                if rel_b:
+                    victim = t_path / rel_b.decode("utf-8", "surrogateescape")
+                    if os.path.lexists(victim):
+                        os.unlink(victim)
+            _run_git(real_target, "checkout-index", "-a", "-f", check=True)
+
+        unstaged_patch = git_dir / "unstaged.patch"
+        if unstaged_patch.is_file() and unstaged_patch.stat().st_size > 0:
+            ap_u = _run_git(real_target, "apply", "--binary", "--whitespace=nowarn", str(unstaged_patch), text=False)
+            if ap_u.returncode != 0:
+                raise AgenticVenvError(
+                    "ERR_GIT_UNPACK_FAILED",
+                    f"Failed applying unstaged.patch: {ap_u.stderr.decode('utf-8', 'replace')}",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+
+        _extract_untracked_tar_safe(git_dir / "untracked.tar", Path(real_target))
+
+        for rel_env, tpl_text in sorted(meta.env_template_files.items()):
+            safe_rel = _validate_rel_member_name(rel_env)
+            merged = merge_dotenv_template(tpl_text, saved_envs.get(safe_rel) if preserve_existing_env_secrets else None)
+            atomic_write_0600(Path(real_target) / safe_rel, merged)
+
+    return meta
