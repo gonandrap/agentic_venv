@@ -51,7 +51,7 @@ from port_session.models import (
 )
 from port_session.translators.capsule import normalize_turns_for_target
 from port_session.translators.hooks import translate_hooks
-from port_session.translators.mcp_permissions import translate_mcp_and_permissions
+from port_session.translators.mcp_permissions import map_model_and_effort, translate_mcp_and_permissions
 from port_session.translators.rules_memory import (
     _register_exclude_paths,
     _resolve_codex_trust,
@@ -74,6 +74,8 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 _WATERMARK_TS_RE = re.compile(r"rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-")
 _WATERMARK_DIR_RE = re.compile(r"(?:^|/)sessions/(\d{4})/(\d{2})/(\d{2})/")
 _SCAFFOLDING_PREFIXES = (
+    "# AGENTS.md instructions for ",
+    "# AGENTS.md instructions\n",
     "<INSTRUCTIONS>",
     "<environment_context>",
     "<skills_instructions>",
@@ -81,7 +83,21 @@ _SCAFFOLDING_PREFIXES = (
     "<multi_agent_mode>",
 )
 _INTERACTIVE_SOURCES = {"cli", "vscode", '{"custom":"atlas"}', '{"custom":"chatgpt"}'}
-_KNOWN_ROLLOUT_TYPES = {"session_meta", "turn_context", "response_item", "event_msg", "compacted"}
+_KNOWN_ROLLOUT_TYPES = {
+    "session_meta",
+    "turn_context",
+    "response_item",
+    "event_msg",
+    "compacted",
+    "world_state",
+    "token_usage_record",
+    "dynamic_tools_updated",
+    "retained_context",
+    "security_risk_score",
+    "inter_agent_communication",
+    "inter_agent_communication_metadata",
+    "realtime_item",
+}
 _FORBIDDEN_LAUNCH_FLAGS = {"--trust", "--worktree"}
 
 
@@ -1493,9 +1509,12 @@ class CodexAdapter:
         ids: PortIds,
         rollout_dt: datetime,
         opts: PortOptions,
+        target_wt: str | None = None,
     ) -> list[dict[str, Any]]:
         iso_ts = rollout_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         real_cwd = canonical_path(target_cwd)
+        wt_real = canonical_path(target_wt) if target_wt else real_cwd
+        codex_home = self._codex_home()
         cap_rel = f".port_session/{ids.port_id}/capsule.md"
         git_meta = _probe_git_meta(real_cwd)
         meta_payload: dict[str, Any] = {
@@ -1511,6 +1530,52 @@ class CodexAdapter:
         if git_meta is not None:
             meta_payload["git"] = git_meta
 
+        tc_model: str | None = opts.target_model
+        if not tc_model and scrubbed_ir.source_vendor == "codex" and scrubbed_ir.source_model:
+            tc_model = scrubbed_ir.source_model
+        if not tc_model:
+            wt_trusted = opts.trust_target is True
+            if opts.trust_target is None and (codex_home / "config.toml").is_file():
+                try:
+                    g_doc = tomlkit.parse((codex_home / "config.toml").read_text(encoding="utf-8"))
+                    projs = g_doc.get("projects")
+                    if isinstance(projs, dict) and isinstance(projs.get(wt_real), dict):
+                        wt_trusted = projs[wt_real].get("trust_level") == "trusted"
+                except Exception:
+                    wt_trusted = False
+            cfg_cands: list[Path] = []
+            if wt_trusted:
+                cfg_cands.append(Path(wt_real) / ".codex" / "config.toml")
+            cfg_cands.append(codex_home / "config.toml")
+            for cfg_cand in cfg_cands:
+                if cfg_cand.is_file():
+                    try:
+                        parsed_cfg = tomlkit.parse(cfg_cand.read_text(encoding="utf-8"))
+                        if isinstance(parsed_cfg.get("model"), str) and str(parsed_cfg["model"]).strip():
+                            tc_model = str(parsed_cfg["model"]).strip()
+                            break
+                    except Exception:
+                        pass
+
+        m_flags, _ = map_model_and_effort(
+            scrubbed_ir.source_vendor, "codex", scrubbed_ir.source_model, scrubbed_ir.source_effort, opts
+        )
+        tc_effort = "medium"
+        for fl_idx, fl_tok in enumerate(m_flags[:-1]):
+            if fl_tok == "-c" and m_flags[fl_idx + 1].startswith('model_reasoning_effort="'):
+                tc_effort = m_flags[fl_idx + 1].split('"', 2)[1]
+                break
+
+        tc_payload: dict[str, Any] = {
+            "turn_id": "turn_0",
+            "cwd": real_cwd,
+            "approval_policy": "on-request",
+            "effort": tc_effort,
+            "sandbox_policy": {"type": "workspace-write"},
+        }
+        if tc_model:
+            tc_payload["model"] = tc_model
+
         lines: list[dict[str, Any]] = [
             {
                 "timestamp": iso_ts,
@@ -1520,14 +1585,7 @@ class CodexAdapter:
             {
                 "timestamp": iso_ts,
                 "type": "turn_context",
-                "payload": {
-                    "turn_id": "turn_0",
-                    "cwd": real_cwd,
-                    "approval_policy": "on-request",
-                    "model": opts.target_model or scrubbed_ir.source_model or "gpt-5.4",
-                    "effort": opts.target_effort or scrubbed_ir.source_effort or "medium",
-                    "sandbox_policy": {"type": "workspace-write"},
-                },
+                "payload": tc_payload,
             },
         ]
 
@@ -1679,7 +1737,9 @@ class CodexAdapter:
         try:
             rel_path, rollout_dt, last_wm = self._compute_rollout_rel_path(codex_home, ids.target_session_id)
             rollout_abs = codex_home / rel_path
-            lines = self._synthesize_rollout_lines(scrubbed_ir, norm_turns, capsule_path, target_cwd, ids, rollout_dt, opts)
+            lines = self._synthesize_rollout_lines(
+                scrubbed_ir, norm_turns, capsule_path, target_cwd, ids, rollout_dt, opts, target_wt=target_wt
+            )
             self._validate_rollout_lines(lines, rel_path, last_wm, target_cwd)
             raw_jsonl = "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n"
             sha = hashlib.sha256(raw_jsonl.encode("utf-8")).hexdigest()

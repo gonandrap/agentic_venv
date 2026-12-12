@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+import base64
 import errno
 import hashlib
 import http.client
@@ -217,6 +218,46 @@ def _read_summary_rows() -> tuple[list[dict[str, Any]], Path | None]:
 def _is_cli_app_data_dir(app_data_str: str) -> bool:
     norm = app_data_str.rstrip("/\\")
     return Path(norm).name == "antigravity-cli" or norm.endswith("/antigravity-cli")
+
+
+def _resolve_app_data_path(app_data_str: str) -> Path:
+    raw = app_data_str.strip()
+    if not raw:
+        return _default_app_data_dir()
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else (_gemini_dir() / p)
+
+
+def _is_agy_status_active(status_val: Any) -> bool:
+    st = str(status_val or "").strip().upper()
+    return st in {
+        "RUNNING",
+        "BUSY",
+        "CANCELING",
+        "CASCADE_RUN_STATUS_RUNNING",
+        "CASCADE_RUN_STATUS_BUSY",
+        "CASCADE_RUN_STATUS_CANCELING",
+    }
+
+
+def _encode_summary_row_json(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            out[k] = {"__ps_bytes_b64__": base64.b64encode(bytes(v)).decode("ascii")}
+        else:
+            out[k] = v
+    return out
+
+
+def _decode_summary_row_json(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, dict) and set(v.keys()) == {"__ps_bytes_b64__"} and isinstance(v["__ps_bytes_b64__"], str):
+            out[k] = base64.b64decode(v["__ps_bytes_b64__"].encode("ascii"))
+        else:
+            out[k] = v
+    return out
 
 
 def _call_ls_rpc(
@@ -458,10 +499,16 @@ class AgyAdapter:
             sum_f = backup_dir / "conversation_summary.json"
             if sum_f.is_file():
                 try:
-                    sum_row = json.loads(sum_f.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    raw_sr = json.loads(sum_f.read_text(encoding="utf-8"))
+                    sum_row = _decode_summary_row_json(raw_sr) if isinstance(raw_sr, dict) else None
+                except (OSError, json.JSONDecodeError, ValueError):
                     sum_row = None
-            return ref, _default_app_data_dir(), sum_row
+            app_resolved = (
+                _resolve_app_data_path(str(sum_row["app_data_dir"]))
+                if isinstance(sum_row, dict) and sum_row.get("app_data_dir")
+                else _default_app_data_dir()
+            )
+            return ref, app_resolved, sum_row
 
         rows, _ = _read_summary_rows()
         candidates: dict[str, tuple[Path, dict[str, Any] | None]] = {}
@@ -471,7 +518,7 @@ class AgyAdapter:
                 continue
             cid = str(r.get("conversation_id") or "")
             if cid:
-                candidates[cid] = (Path(app_d_str), r)
+                candidates[cid] = (_resolve_app_data_path(app_d_str), r)
 
         def_app = _default_app_data_dir()
         brain_base = def_app / "brain"
@@ -520,7 +567,7 @@ class AgyAdapter:
             cid = str(r.get("conversation_id") or "")
             if not cid or cid in seen_ids:
                 continue
-            app_p = Path(app_str)
+            app_p = _resolve_app_data_path(app_str)
             brain_dir = app_p / "brain" / cid
             log_p, _ = self._find_transcript_log(brain_dir)
             conv_db = app_p / "conversations" / f"{cid}.db"
@@ -555,7 +602,7 @@ class AgyAdapter:
             upd_ms = _iso_to_ms(str(r.get("last_modified_time") or ""))
             row_live: LivenessStatus = (
                 "LIVE_FOREGROUND"
-                if (str(r.get("status") or "").upper() == "RUNNING" or int(r.get("not_fully_idle") or 0) != 0)
+                if (_is_agy_status_active(r.get("status")) or int(r.get("not_fully_idle") or 0) != 0)
                 else "IDLE"
             )
             results.append(
@@ -625,7 +672,7 @@ class AgyAdapter:
         if summary_row is not None:
             db_status = str(summary_row.get("status") or "").upper()
             not_idle = int(summary_row.get("not_fully_idle") or 0)
-            if db_status == "RUNNING" or not_idle != 0:
+            if _is_agy_status_active(db_status) or not_idle != 0:
                 fg_live = True
                 signals.append(f"db:status={db_status},not_fully_idle={not_idle}")
 
@@ -758,13 +805,30 @@ class AgyAdapter:
                     rel = fp.relative_to(backup_dir).as_posix()
                     files_manifest[rel] = _sha256_bytes(fp.read_bytes())
 
+        src_sum_db: str | None = None
         if summary_row is not None:
-            sum_json = json.dumps(summary_row, indent=2, sort_keys=True) + "\n"
+            sum_json = json.dumps(_encode_summary_row_json(summary_row), indent=2, sort_keys=True) + "\n"
             files_manifest["conversation_summary.json"] = atomic_write_0600(
                 backup_dir / "conversation_summary.json", sum_json
             )
+            for db_cand in _candidate_summary_dbs():
+                try:
+                    mem_c = sqlite_ro_backup(db_cand)
+                    try:
+                        hit = mem_c.execute(
+                            "SELECT 1 FROM conversation_summaries WHERE conversation_id = ? LIMIT 1", (conv_id,)
+                        ).fetchone()
+                        if hit is not None:
+                            src_sum_db = str(db_cand)
+                            break
+                    finally:
+                        mem_c.close()
+                except sqlite3.Error:
+                    continue
 
-        state_doc = {"vendor": "agy", "session_id": conv_id, "files": files_manifest}
+        state_doc: dict[str, Any] = {"vendor": "agy", "session_id": conv_id, "files": files_manifest}
+        if src_sum_db:
+            state_doc["summary_db_path"] = src_sum_db
         atomic_write_0600(backup_dir / "source-state.json", json.dumps(state_doc, indent=2) + "\n")
         return state_doc
 
@@ -829,8 +893,9 @@ class AgyAdapter:
         brain_root = (backup_dir / "brain" / conv_id) if backup_dir is not None else (app_data / "brain" / conv_id)
         if backup_dir is not None and summary_row is None and (backup_dir / "conversation_summary.json").is_file():
             try:
-                summary_row = json.loads((backup_dir / "conversation_summary.json").read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                raw_sr2 = json.loads((backup_dir / "conversation_summary.json").read_text(encoding="utf-8"))
+                summary_row = _decode_summary_row_json(raw_sr2) if isinstance(raw_sr2, dict) else None
+            except (OSError, json.JSONDecodeError, ValueError):
                 summary_row = None
 
         log_p, is_trunc_log = self._find_transcript_log(brain_root)
@@ -2085,6 +2150,7 @@ class AgyAdapter:
         snap_dir = Path(disp.archived_source_dir) if used_archived_dir and disp.archived_source_dir else Path(disp.backup_dir)
 
         state_f = snap_dir / "source-state.json"
+        recorded_sum_db: Path | None = None
         if state_f.is_file():
             try:
                 state_doc = json.loads(state_f.read_text(encoding="utf-8"))
@@ -2094,6 +2160,8 @@ class AgyAdapter:
                     f"Corrupt source-state.json in '{snap_dir}': {exc}",
                     ExitCode.PREFLIGHT_BLOCKED,
                 ) from exc
+            if isinstance(state_doc, dict) and isinstance(state_doc.get("summary_db_path"), str) and state_doc["summary_db_path"]:
+                recorded_sum_db = Path(state_doc["summary_db_path"])
             files_map = state_doc.get("files") if isinstance(state_doc, dict) else None
             if isinstance(files_map, dict):
                 for rel_p, exp_sha in files_map.items():
@@ -2108,17 +2176,28 @@ class AgyAdapter:
         sum_f = snap_dir / "conversation_summary.json"
         if sum_f.is_file():
             try:
-                sum_row = json.loads(sum_f.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                raw_sum = json.loads(sum_f.read_text(encoding="utf-8"))
+                sum_row = _decode_summary_row_json(raw_sum) if isinstance(raw_sum, dict) else None
+            except (OSError, json.JSONDecodeError, ValueError):
                 sum_row = None
 
         app_data = (
-            Path(str(sum_row["app_data_dir"]))
+            _resolve_app_data_path(str(sum_row["app_data_dir"]))
             if isinstance(sum_row, dict) and sum_row.get("app_data_dir")
             else _default_app_data_dir()
         )
         dbs = _candidate_summary_dbs()
-        target_sum_db = dbs[0] if dbs else (_gemini_dir() / "config" / "conversation_summaries.db")
+        app_sum_cand = app_data / "conversation_summaries.db"
+        if recorded_sum_db is not None:
+            target_sum_db = recorded_sum_db
+        elif app_sum_cand.is_file():
+            target_sum_db = app_sum_cand
+        elif dbs:
+            target_sum_db = dbs[0]
+        elif isinstance(sum_row, dict) and sum_row.get("app_data_dir"):
+            target_sum_db = app_sum_cand
+        else:
+            target_sum_db = _gemini_dir() / "config" / "conversation_summaries.db"
 
         # Acquire immediate write lock on conversation_summaries.db FIRST so busy DB fails cleanly with Exit 2
         db_conn: sqlite3.Connection | None = None

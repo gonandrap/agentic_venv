@@ -1737,6 +1737,7 @@ def test_review_i1_i3_i4_lsof_busy_archive_restore_zero_byte_mute_linked_hooks_a
         source_cli_version="2.1.7",
         session_id="31f3f224-f440-41ac-9244-b27ff054116d",
         source_cwd_realpath=wt_real,
+        source_model="claude-opus-5-5",
         title="",
         turns=[
             IRTurn(
@@ -1753,6 +1754,125 @@ def test_review_i1_i3_i4_lsof_busy_archive_restore_zero_byte_mute_linked_hooks_a
     assert res_b.strategy_executed == "hybrid" and res_b.ledger_abs_path is not None
     synth_lines = [json.loads(x) for x in Path(res_b.ledger_abs_path).read_text(encoding="utf-8").splitlines()]
     assert synth_lines[0]["payload"]["git"]["branch"] == "feat/src-wt"
+    # Foreign source_model must NOT leak into Codex turn_context.payload.model unless target_model or codex config sets one
+    tc_line = next(x for x in synth_lines if x["type"] == "turn_context")
+    assert tc_line["payload"].get("model") != "claude-opus-5-5"
     first_um = next(x["payload"]["message"] for x in synth_lines if x["type"] == "event_msg" and x["payload"]["type"] == "user_message")
     assert not first_um.lstrip().startswith("[Ported Session")
 
+
+
+def test_codex_0174_agents_md_scaffolding_and_telemetry_records_filtered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real codex 0.174.0 rollouts emit '# AGENTS.md instructions for ...' user scaffolding + world_state/token_usage_record."""
+    codex_dir = tmp_path / "codex_home"
+    roll_dir = codex_dir / "sessions" / "2026" / "12" / "11"
+    roll_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+
+    sid = "01a268f9-7528-7732-8683-fff12f0ff9ef"
+    roll_p = roll_dir / f"rollout-2026-12-11T22-38-29-{sid}.jsonl"
+    recs = [
+        {"timestamp": "2026-12-12T06:38:30Z", "type": "session_meta", "payload": {"id": sid, "cwd": str(tmp_path), "cli_version": "0.174.0", "source": "exec"}},
+        {
+            "timestamp": "2026-12-12T06:38:31Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": f"# AGENTS.md instructions for {tmp_path}\n\n<INSTRUCTIONS>\nKeep concise.\n</INSTRUCTIONS>"},
+                    {"type": "input_text", "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"},
+                ],
+            },
+        },
+        {"timestamp": "2026-12-12T06:38:31Z", "type": "world_state", "payload": {}},
+        {
+            "timestamp": "2026-12-12T06:38:32Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Remember COBALT-7391"}],
+            },
+        },
+        {
+            "timestamp": "2026-12-12T06:38:33Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "RECORDED COBALT-7391"}],
+            },
+        },
+        {"timestamp": "2026-12-12T06:38:33Z", "type": "token_usage_record", "payload": {}},
+    ]
+    roll_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    past = time.time() - 30.0
+    os.utime(roll_p, (past, past))
+
+    ir, warns = CodexAdapter().read_session(sid)
+    assert warns == []
+    assert ir.dropped_events == 0
+    assert len(ir.turns) == 1
+    assert ir.turns[0].user_text == "Remember COBALT-7391"
+    assert ir.turns[0].steps[0].text == "RECORDED COBALT-7391"
+
+
+def test_codex_turn_context_effort_normalization_and_untrusted_subdir_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify turn_context.payload.effort uses normalized Codex ReasoningEffort and untrusted .codex/config.toml is ignored."""
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+
+    repo = tmp_path / "untrusted_repo"
+    sub_cwd = repo / "packages" / "sub"
+    sub_cwd.mkdir(parents=True, exist_ok=True)
+    git_run(repo, "init", "-b", "main")
+    (repo / ".codex").mkdir(parents=True, exist_ok=True)
+    (repo / ".codex" / "config.toml").write_text('model = "untrusted-evil-model"\n', encoding="utf-8")
+
+    wt_real = canonical_path(repo)
+    sub_real = canonical_path(sub_cwd)
+    tx, ids, _ = _make_tx_and_ids(tmp_path, repo)
+
+    ir = SessionIR(
+        source_vendor="claude",
+        source_cli_version="2.1.346",
+        session_id="0448f2f6-1256-4fc4-b771-4c38b8154516",
+        source_cwd_realpath=sub_real,
+        source_model="claude-opus-5-5",
+        source_effort="auto",
+        turns=[
+            IRTurn(
+                turn_index=0,
+                timestamp="2026-12-12T06:00:00Z",
+                user_kind="human",
+                user_text="Inspect subpackage",
+                steps=[IRAssistantStep(text="Done")],
+            )
+        ],
+    )
+    cap_p = Path(wt_real) / ".port_session" / ids.port_id / "capsule.md"
+    # 1. Untrusted repo -> ignores .codex/config.toml model AND maps frontier+'auto' -> effort='high' (never 'auto')!
+    opts_untrusted = PortOptions(cwd_realpath=sub_real, trust_target=False)
+    res_u = CodexAdapter().write_session(ir, ir.turns, "# Cap\n", cap_p, wt_real, sub_real, ids, tx, opts_untrusted)
+    assert res_u.ledger_abs_path is not None
+    tc_u = next(json.loads(x)["payload"] for x in Path(res_u.ledger_abs_path).read_text(encoding="utf-8").splitlines() if json.loads(x)["type"] == "turn_context")
+    assert "model" not in tc_u
+    assert tc_u["effort"] == "high"
+
+    # 2. Trusted repo from subdir -> reads worktree root .codex/config.toml model and maps source_effort='max' -> 'xhigh'!
+    (repo / ".codex" / "config.toml").write_text('model = "gpt-6.2-sol"\n', encoding="utf-8")
+    tx2, ids2, _ = _make_tx_and_ids(tmp_path / "t2", repo)
+    ir_max = ir.model_copy(update={"source_effort": "max"})
+    cap_p2 = Path(wt_real) / ".port_session" / ids2.port_id / "capsule.md"
+    opts_trusted = PortOptions(cwd_realpath=sub_real, trust_target=True)
+    res_t = CodexAdapter().write_session(ir_max, ir_max.turns, "# Cap\n", cap_p2, wt_real, sub_real, ids2, tx2, opts_trusted)
+    assert res_t.ledger_abs_path is not None
+    tc_t = next(json.loads(x)["payload"] for x in Path(res_t.ledger_abs_path).read_text(encoding="utf-8").splitlines() if json.loads(x)["type"] == "turn_context")
+    assert tc_t["model"] == "gpt-6.2-sol"
+    assert tc_t["effort"] == "xhigh"

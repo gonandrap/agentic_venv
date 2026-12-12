@@ -1280,12 +1280,18 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             sqlite_checks["codex_state_5"] = False
 
-        agy_db = Path.home() / ".gemini" / "config" / "conversation_summaries.db"
+        agy_db_cands = [
+            Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db",
+            Path.home() / ".gemini" / "config" / "conversation_summaries.db",
+            Path.home() / ".gemini" / "conversation_summaries.db",
+        ]
         try:
-            if agy_db.is_file():
-                c = sqlite_ro_backup(agy_db)
-                c.close()
-                sqlite_checks["agy_summaries"] = True
+            for agy_db in agy_db_cands:
+                if agy_db.is_file():
+                    c = sqlite_ro_backup(agy_db)
+                    c.close()
+                    sqlite_checks["agy_summaries"] = True
+                    break
         except OSError as exc:
             if exc.errno in (errno.EPERM, errno.EACCES) or isinstance(exc, PermissionError):
                 sandbox_blocked = True

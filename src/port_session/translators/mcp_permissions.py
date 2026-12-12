@@ -158,6 +158,11 @@ def map_model_and_effort(
     warnings: list[DiagnosticWarning] = []
     implied_effort: str | None = None
 
+    has_explicit_eff = bool(opts.target_effort and opts.target_effort.strip())
+    clean_src_eff: str | None = None
+    if source_effort and source_effort.strip() and source_effort.strip().lower() != "auto":
+        clean_src_eff = source_effort.strip()
+
     if opts.target_model:
         flags.extend(["-m", opts.target_model] if dst == "codex" else ["--model", opts.target_model])
     elif source_model and source_model.strip():
@@ -170,12 +175,12 @@ def map_model_and_effort(
             if is_frontier:
                 if dst == "claude":
                     flags.extend(["--model", "opus"])
-                elif dst == "codex":
-                    flags.extend(["-m", "gpt-5.4"])
+                elif clean_src_eff is None and not has_explicit_eff:
+                    implied_effort = "high"
             elif is_fast:
                 if dst == "claude":
                     flags.extend(["--model", "haiku"])
-                elif source_effort is None and opts.target_effort is None:
+                elif clean_src_eff is None and not has_explicit_eff:
                     implied_effort = "low"
             warnings.append(
                 DiagnosticWarning(
@@ -186,39 +191,44 @@ def map_model_and_effort(
                 )
             )
 
-    eff_raw = opts.target_effort or source_effort or implied_effort
-    if eff_raw and eff_raw.strip():
-        eff = eff_raw.strip().lower()
-        if opts.target_effort:
+    eff_raw = (opts.target_effort.strip() if has_explicit_eff and opts.target_effort else None) or clean_src_eff or implied_effort
+    if eff_raw:
+        eff = eff_raw.lower()
+        mapped_eff: str | None = None
+        if has_explicit_eff and opts.target_effort:
             mapped_eff = opts.target_effort.strip()
         elif eff in ("none", "minimal"):
-            if dst == "claude":
+            if dst in ("claude", "agy"):
                 mapped_eff = "low"
                 warnings.append(
                     DiagnosticWarning(
                         code="WARN_EFFORT_ROUNDED_UP",
                         severity="warning",
-                        message=f"Source effort '{eff}' rounded up to 'low' (lowest supported in Claude Code).",
+                        message=f"Source effort '{eff}' rounded up to 'low' (lowest universally supported in {dst}).",
                         item_ref=eff_raw,
                     )
                 )
-            elif dst == "codex":
-                mapped_eff = "minimal"
             else:
-                mapped_eff = "none"
+                mapped_eff = "minimal"
         elif eff in ("low", "medium", "high"):
             mapped_eff = eff
         elif eff == "xhigh":
             mapped_eff = "max" if dst == "claude" else "xhigh"
-        elif eff == "max":
-            mapped_eff = "xhigh" if dst == "codex" else "max"
-        else:
+        elif eff in ("max", "ultra", "persistent"):
+            if src == dst and dst == "codex" and eff in ("ultra", "persistent"):
+                mapped_eff = eff
+            elif dst == "codex":
+                mapped_eff = "xhigh"
+            else:
+                mapped_eff = "max"
+        elif src == dst:
             mapped_eff = eff
 
-        if dst == "codex":
-            flags.extend(["-c", f'model_reasoning_effort="{mapped_eff}"'])
-        else:
-            flags.extend(["--effort", mapped_eff])
+        if mapped_eff:
+            if dst == "codex":
+                flags.extend(["-c", f'model_reasoning_effort="{mapped_eff}"'])
+            else:
+                flags.extend(["--effort", mapped_eff])
 
     return flags, warnings
 

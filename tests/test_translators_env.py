@@ -1053,18 +1053,39 @@ def test_reverse_shim_b_missing_agents_dir_and_codex_linked_worktree_gate(tmp_pa
 
 def test_map_model_and_effort_matrix() -> None:
     opts = PortOptions(cwd_realpath="/tmp")
+    # Cross-vendor frontier -> codex must NOT hardcode '-m gpt-5.4' (rejected on ChatGPT Codex accounts); maps effort instead!
     flags, warns = map_model_and_effort("claude", "codex", "claude-opus-4-1", "max", opts)
-    assert flags == ["-m", "gpt-5.4", "-c", 'model_reasoning_effort="xhigh"']
+    assert flags == ["-c", 'model_reasoning_effort="xhigh"']
     assert "INFO_MODEL_TIER_MAPPED" in {w.code for w in warns}
+
+    flags_front_no_eff, _ = map_model_and_effort("claude", "codex", "claude-opus-4-1", None, opts)
+    assert flags_front_no_eff == ["-c", 'model_reasoning_effort="high"']
 
     flags_f, warns_f = map_model_and_effort("claude", "agy", "haiku", None, opts)
     assert flags_f == ["--effort", "low"]
     assert "INFO_MODEL_TIER_MAPPED" in {w.code for w in warns_f}
 
+    # Source 'none'/'minimal' effort -> agy rounds up to 'low' (gemini-4-neon rejects --effort none!)
+    flags_min_agy, warns_min_agy = map_model_and_effort("codex", "agy", "gpt-6.2-sol", "none", opts)
+    assert flags_min_agy == ["--effort", "low"]
+    assert "WARN_EFFORT_ROUNDED_UP" in {w.code for w in warns_min_agy}
+
     flags_ov, _ = map_model_and_effort(
         "codex", "claude", "gpt-5.4", "minimal", PortOptions(cwd_realpath="/tmp", target_model="sonnet", target_effort="high")
     )
     assert flags_ov == ["--model", "sonnet", "--effort", "high"]
+
+    # Claude effortLevel='auto' or whitespace must be ignored (never emit '--effort auto' or model_reasoning_effort='auto')
+    flags_auto_agy, _ = map_model_and_effort("claude", "agy", "claude-opus-4-1", "auto", opts)
+    assert flags_auto_agy == ["--effort", "high"]
+    flags_auto_cx, _ = map_model_and_effort("claude", "codex", "claude-sonnet-4-5", "auto", opts)
+    assert flags_auto_cx == []
+
+    # Codex 'ultra'/'persistent' clamps to 'max' on claude/agy; unknown cross-vendor effort is dropped safely
+    flags_ultra, _ = map_model_and_effort("codex", "agy", "gpt-6.2-sol", "ultra", opts)
+    assert flags_ultra == ["--effort", "max"]
+    flags_unk, _ = map_model_and_effort("codex", "claude", None, "custom_unknown_effort", opts)
+    assert flags_unk == []
 
 
 

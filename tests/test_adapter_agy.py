@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import stat
@@ -1404,3 +1405,134 @@ def test_agy_i3_i4_liveness_lsof_mtime_overflow_gate_custom_env_and_restore_inte
             target_session_id="0193b5e2-7c55-7000-8000-91a2b3c4d5e6",
         )
     ) == []
+
+
+def test_agy_relative_app_data_dir_and_blob_raw_summary_roundtrip(
+    tmp_path: Path, hermetic_env: dict[str, Path]
+) -> None:
+    """Real agy 1.5.29 stores app_data_dir='antigravity-cli' (relative to ~/.gemini) and raw_summary BLOB bytes."""
+    ws_repo = _init_git_repo(tmp_path / "live_agy_repo")
+    conv_id = "2955a669-740a-434a-9eb0-8fc5a9bec6be"
+    gdir = hermetic_env["gemini_dir"]
+    app_data = gdir / "antigravity-cli"
+    logs_dir = app_data / "brain" / conv_id / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_f = logs_dir / "transcript_full.jsonl"
+    log_f.write_text(
+        json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Remember NEBULA-6154"}) + "\n"
+        + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "RECORDED NEBULA-6154"}) + "\n",
+        encoding="utf-8",
+    )
+    past = time.time() - 30.0
+    os.utime(log_f, (past, past))
+
+    sum_db = app_data / "conversation_summaries.db"
+    conn = sqlite3.connect(str(sum_db))
+    raw_blob = b"\n\x12Remember NEBULA-6154\x10\x02"
+    try:
+        conn.execute(
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER,
+                app_data_dir TEXT,
+                raw_summary BLOB
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                conv_id,
+                "",
+                "Remember NEBULA-6154",
+                "2026-12-12 06:42:33.570207+00:00",
+                json.dumps([ws_repo.as_uri()]),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                0,
+                0,
+                "antigravity-cli",
+                raw_blob,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    adapter = AgyAdapter()
+    found = adapter.discover_sessions(str(ws_repo))
+    assert [s.session_id for s in found] == [conv_id]
+
+    bak_dir = tmp_path / "bak_blob"
+    ir, _ = adapter.read_session(conv_id, backup_dir=bak_dir)
+    assert len(ir.turns) == 1
+    assert "NEBULA-6154" in ir.turns[0].steps[0].text
+
+    # Delete row and brain dir, then restore_source -> app_data_dir resolves under ~/.gemini and raw_summary stays bytes!
+    shutil.rmtree(app_data / "brain" / conv_id)
+    conn2 = sqlite3.connect(str(sum_db))
+    conn2.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (conv_id,))
+    conn2.commit()
+    conn2.close()
+
+    disp = SourceDispositionJournal(
+        session_id=conv_id,
+        source_cwd_realpath=str(ws_repo),
+        mode="delete",
+        backup_dir=str(bak_dir),
+        target_session_id="0193b5e2-7c55-7000-8000-91a2b3c4d5e6",
+    )
+    assert adapter.restore_source(disp) == []
+    assert (app_data / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl").is_file()
+    conn3 = sqlite3.connect(str(sum_db))
+    restored_row = conn3.execute(
+        "SELECT app_data_dir, raw_summary FROM conversation_summaries WHERE conversation_id = ?", (conv_id,)
+    ).fetchone()
+    conn3.close()
+    assert restored_row is not None
+    assert restored_row[0] == "antigravity-cli"
+    assert restored_row[1] == raw_blob
+
+    # Verify CASCADE_RUN_STATUS_RUNNING liveness, coexisting config/ DB restore routing, and doctor() summary DB check!
+    from port_session.orchestrator import Orchestrator
+    doc_rep = Orchestrator().doctor(str(ws_repo))
+    assert doc_rep["sqlite_ro"].get("agy_summaries") is True
+
+    # Create a decoy config/conversation_summaries.db alongside antigravity-cli/conversation_summaries.db
+    decoy_db = gdir / "config" / "conversation_summaries.db"
+    _seed_summaries_db(decoy_db, [])
+    bak_coexist = tmp_path / "bak_coexist"
+    adapter.backup_source(conv_id, bak_coexist)
+
+    conn_run = sqlite3.connect(str(sum_db))
+    conn_run.execute("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id = ?", (conv_id,))
+    conn_run.commit()
+    conn_run.close()
+    assert adapter.check_liveness(conv_id).status == "LIVE_FOREGROUND"
+    assert adapter.discover_sessions(str(ws_repo))[0].liveness == "LIVE_FOREGROUND"
+
+    # Delete from antigravity-cli/conversation_summaries.db and restore -> restores to originating antigravity-cli DB, not decoy!
+    conn_del = sqlite3.connect(str(sum_db))
+    conn_del.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (conv_id,))
+    conn_del.commit()
+    conn_del.close()
+    adapter.restore_source(
+        SourceDispositionJournal(
+            session_id=conv_id,
+            source_cwd_realpath=str(ws_repo),
+            mode="delete",
+            backup_dir=str(bak_coexist),
+            target_session_id="0193b5e2-7c55-7000-8000-91a2b3c4d5e6",
+        )
+    )
+    conn_chk = sqlite3.connect(str(sum_db))
+    assert conn_chk.execute("SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id = ?", (conv_id,)).fetchone()[0] == 1
+    conn_chk.close()
