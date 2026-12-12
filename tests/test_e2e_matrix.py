@@ -1,0 +1,995 @@
+"""Full 6-pair cross-vendor E2E matrix, CLI UX/wizard, and supervised launcher TDD suite (Task 7)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+try:
+    from tests.conftest import _write_executable, git_run
+except ModuleNotFoundError:
+    from conftest import _write_executable, git_run  # type: ignore[no-redef]
+
+from port_session.adapters.agy import AgyAdapter
+from port_session.cli import build_parser, main
+from port_session.git_ops import compute_porcelain_v2_digest
+from port_session.models import ExitCode, PortSessionError, VendorId
+from port_session.orchestrator import Orchestrator
+from port_session.utils.paths import (
+    canonical_path,
+    encode_claude_project_slug,
+    generate_uuid4,
+    resolve_git_roots,
+)
+
+ALL_SIX_PAIRS: list[tuple[VendorId, VendorId]] = [
+    ("claude", "agy"),
+    ("claude", "codex"),
+    ("codex", "agy"),
+    ("codex", "claude"),
+    ("agy", "claude"),
+    ("agy", "codex"),
+]
+
+SAMPLE_SECRET = "sk-ant-api03-SECRETKEY1234567890ABCDEFG"
+
+
+def _git_raw(cwd: Path, *args: str) -> bytes:
+    env = os.environ.copy()
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        env=env,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _dump_sqlite_canonical(db_path: Path) -> str:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tables = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        dump_obj: dict[str, list[dict[str, Any]]] = {}
+        for tbl in tables:
+            cols = [c[1] for c in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+            rows = conn.execute(f'SELECT * FROM "{tbl}"').fetchall()
+            row_dicts = [dict(zip(cols, row)) for row in rows]
+            row_dicts.sort(key=lambda d: json.dumps(d, sort_keys=True, default=str))
+            dump_obj[tbl] = row_dicts
+        return json.dumps(dump_obj, sort_keys=True, default=str)
+    finally:
+        conn.close()
+
+
+def snapshot_tree_sha256(repo: Path, fake_home: Path) -> str:
+    """Hash repo working tree + git status/exclude/worktrees/branches and vendor home configs (M-R2-1)."""
+    h = hashlib.sha256()
+    real_repo = Path(canonical_path(repo))
+    real_home = Path(canonical_path(fake_home))
+
+    # 1. Hash every entry in repo outside .git/
+    for root, dirs, files in os.walk(real_repo, topdown=True, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        rel_root = Path(root).relative_to(real_repo).as_posix()
+        h.update(f"REPO_DIR:{rel_root}\0".encode("utf-8"))
+        for fname in sorted(files):
+            fp = Path(root) / fname
+            rel_f = fp.relative_to(real_repo).as_posix()
+            if os.path.islink(fp):
+                h.update(f"REPO_LINK:{rel_f}->{os.readlink(fp)}\0".encode("utf-8"))
+            else:
+                mode = stat.S_IMODE(fp.lstat().st_mode)
+                h.update(f"REPO_FILE:{rel_f}:{oct(mode)}:".encode("utf-8"))
+                h.update(fp.read_bytes())
+                h.update(b"\0")
+
+    # 2. Hash exact info/exclude bytes, porcelain=v2, diffs, branches, and worktrees
+    excl_out = _git_raw(real_repo, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+    excl_p = Path(excl_out.decode("utf-8").strip())
+    h.update(b"GIT_EXCLUDE:")
+    if excl_p.is_file():
+        h.update(excl_p.read_bytes())
+    h.update(b"\0GIT_PORCELAIN:")
+    h.update(_git_raw(real_repo, "status", "--porcelain=v2", "-z"))
+    h.update(b"\0GIT_DIFF_WT:")
+    h.update(_git_raw(real_repo, "diff", "--binary", "--no-ext-diff"))
+    h.update(b"\0GIT_DIFF_IDX:")
+    h.update(_git_raw(real_repo, "diff", "--cached", "--binary", "--no-ext-diff", "HEAD"))
+    h.update(b"\0GIT_BRANCHES:")
+    h.update(_git_raw(real_repo, "branch", "--list", "--format=%(refname) %(objectname)"))
+    h.update(b"\0GIT_WORKTREES:")
+    h.update(_git_raw(real_repo, "worktree", "list", "--porcelain"))
+
+    # 3. Hash vendor home directories/files excluding ~/.port_session and SQLite WAL/SHM sidecars
+    for root, dirs, files in os.walk(real_home, topdown=True, followlinks=False):
+        rel_dir_parts = Path(root).relative_to(real_home).parts
+        if rel_dir_parts and rel_dir_parts[0] == ".port_session":
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if not (root == str(real_home) and d == ".port_session"))
+        rel_root = Path(root).relative_to(real_home).as_posix()
+        h.update(f"HOME_DIR:{rel_root}\0".encode("utf-8"))
+        for fname in sorted(files):
+            if fname.endswith(("-wal", "-shm")):
+                continue
+            fp = Path(root) / fname
+            rel_f = fp.relative_to(real_home).as_posix()
+            if os.path.islink(fp):
+                h.update(f"HOME_LINK:{rel_f}->{os.readlink(fp)}\0".encode("utf-8"))
+            elif fname.endswith((".sqlite", ".db")):
+                h.update(f"HOME_SQLITE:{rel_f}:{_dump_sqlite_canonical(fp)}\0".encode("utf-8"))
+            elif fname == "sessions-index.json":
+                doc = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("entries"), list):
+                    norm_entries = []
+                    for ent in doc["entries"]:
+                        if isinstance(ent, dict):
+                            norm_entries.append({**ent, "fileMtime": 0})
+                    norm_entries.sort(key=lambda e: str(e.get("sessionId") or ""))
+                    doc = {**doc, "entries": norm_entries}
+                h.update(f"HOME_SIDX:{rel_f}:{json.dumps(doc, sort_keys=True)}\0".encode("utf-8"))
+            else:
+                h.update(f"HOME_FILE:{rel_f}:".encode("utf-8"))
+                h.update(fp.read_bytes())
+                h.update(b"\0")
+
+    return h.hexdigest()
+
+
+def _seed_dirty_git_repo(repo_dir: Path, src: VendorId) -> Path:
+    """Create a realistic Git repo with source vendor customizations + staged, unstaged, untracked, & ignored files."""
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    git_run(repo_dir, "init", "-b", "feat/port-e2e")
+    (repo_dir / ".gitignore").write_text(".env*\nCLAUDE.local.md\n", encoding="utf-8")
+    (repo_dir / "README.md").write_text("# Port Session E2E Repo\n", encoding="utf-8")
+    (repo_dir / "src").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "src" / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+
+    # Commit source workspace customizations cleanly so they belong to HEAD before dirty edits
+    if src == "claude":
+        (repo_dir / "CLAUDE.md").write_text("# Claude Rules\nEnforce strict mypy and pytest.\n", encoding="utf-8")
+        sk = repo_dir / ".claude" / "skills" / "audit-check"
+        sk.mkdir(parents=True, exist_ok=True)
+        (sk / "SKILL.md").write_text(
+            "---\nname: audit-check\ndescription: Run security audit\n---\nVerify all inputs.\n",
+            encoding="utf-8",
+        )
+        (repo_dir / ".claude" / "settings.json").write_text(
+            json.dumps(
+                {
+                    "permissions": {"allow": ["Bash(pytest *)"], "deny": ["Bash(rm -rf *)"]},
+                    "hooks": {
+                        "PreToolUse": [
+                            {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo ok", "timeout": 10}]}
+                        ]
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (repo_dir / ".mcp.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "docs-srv": {"type": "stdio", "command": "npx", "args": ["-y", "@acme/docs-mcp"]}
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    elif src == "codex":
+        (repo_dir / "AGENTS.md").write_text("# Codex Rules\nPrefer pure functions.\n", encoding="utf-8")
+        sk = repo_dir / ".agents" / "skills" / "tdd-verify"
+        sk.mkdir(parents=True, exist_ok=True)
+        (sk / "SKILL.md").write_text(
+            "---\nname: tdd-verify\ndescription: Verify TDD cycle\n---\nRun pytest first.\n",
+            encoding="utf-8",
+        )
+        (repo_dir / ".codex" / "rules").mkdir(parents=True, exist_ok=True)
+        (repo_dir / ".codex" / "config.toml").write_text(
+            'model = "gpt-5.4"\nmodel_reasoning_effort = "high"\n\n'
+            '[mcp_servers.docs_srv]\ncommand = "npx"\nargs = ["-y", "@acme/docs-mcp"]\n',
+            encoding="utf-8",
+        )
+        (repo_dir / ".codex" / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "exec_command",
+                                "hooks": [{"type": "command", "command": "echo ok", "timeoutSec": 10}],
+                            }
+                        ]
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    else:  # src == "agy"
+        (repo_dir / "GEMINI.md").write_text("# Agy Rules\nNever mutate outside scope.\n", encoding="utf-8")
+        rules_d = repo_dir / ".agents" / "rules"
+        rules_d.mkdir(parents=True, exist_ok=True)
+        (rules_d / "py-style.md").write_text(
+            '---\ntrigger: always_on\ndescription: "Python style"\n---\nUse Python 3.12 type hints.\n',
+            encoding="utf-8",
+        )
+        sk = repo_dir / ".agents" / "skills" / "smoke-run"
+        sk.mkdir(parents=True, exist_ok=True)
+        (sk / "SKILL.md").write_text(
+            "---\nname: smoke-run\ndescription: Run smoke suite\n---\nExecute smoke checks.\n",
+            encoding="utf-8",
+        )
+        plug = repo_dir / ".agents" / "plugins" / "ops-kit"
+        plug.mkdir(parents=True, exist_ok=True)
+        (plug / "plugin.json").write_text(
+            json.dumps({"name": "ops-kit", "version": "1.0.0", "description": "Ops MCP"}) + "\n",
+            encoding="utf-8",
+        )
+        (plug / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"docs-srv": {"command": "npx", "args": ["-y", "@acme/docs-mcp"]}}}) + "\n",
+            encoding="utf-8",
+        )
+
+    git_run(repo_dir, "add", "-A")
+    git_run(repo_dir, "commit", "-m", "seed repo and vendor customizations")
+
+    # Now create dirty working tree: staged + unstaged + untracked + allowlisted ignored
+    (repo_dir / "src" / "staged_feature.py").write_text("FEATURE_FLAG = True\n", encoding="utf-8")
+    (repo_dir / "src" / "app.py").write_text("def run() -> int:\n    return 2\n", encoding="utf-8")
+    git_run(repo_dir, "add", "src/staged_feature.py", "src/app.py")
+
+    # Unstaged modification on top of staged index
+    (repo_dir / "src" / "app.py").write_text("def run() -> int:\n    return 3  # unstaged\n", encoding="utf-8")
+    # Untracked file
+    (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "tests" / "test_untracked.py").write_text("def test_wip() -> None:\n    assert True\n", encoding="utf-8")
+    # Allowlisted gitignored local files
+    (repo_dir / ".env.local").write_text("LOCAL_DEV_PORT=8080\n", encoding="utf-8")
+    (repo_dir / "CLAUDE.local.md").write_text("Local developer note: prefer fast tests.\n", encoding="utf-8")
+
+    return Path(canonical_path(repo_dir))
+
+
+def _seed_vendor_session_and_home(
+    src: VendorId,
+    real_repo: Path,
+    hermetic_env: dict[str, Path],
+    active_lock: bool = False,
+    include_user_mcp: bool = False,
+) -> str:
+    """Seed source session transcript/DB + project memories + tasks in hermetic $HOME; return session_id."""
+    home = hermetic_env["home"]
+    claude_dir = hermetic_env["claude_dir"]
+    codex_dir = hermetic_env["codex_dir"]
+    gemini_dir = hermetic_env["gemini_dir"]
+    src_roots = resolve_git_roots(str(real_repo))
+    big_output = ("LINE_OK: test output row\n" * 750) + f"\nLEAKED_KEY={SAMPLE_SECRET}\n"
+    age_sec = 0.0 if active_lock else 120.0
+    past_epoch = time.time() - age_sec
+
+    if src == "claude":
+        sid = generate_uuid4()
+        slug = encode_claude_project_slug(str(real_repo))
+        proj_dir = claude_dir / "projects" / slug
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        u1, a1, u2, a2, u3, a3 = [generate_uuid4() for _ in range(6)]
+        tool_id = "toolu_01ABCDEF1234567890ABCDEF"
+        records: list[dict[str, Any]] = [
+            {
+                "parentUuid": None,
+                "isSidechain": False,
+                "userType": "external",
+                "cwd": str(real_repo),
+                "sessionId": sid,
+                "version": "2.1.7",
+                "gitBranch": "feat/port-e2e",
+                "type": "user",
+                "message": {"role": "user", "content": "Inspect app.py and run diagnostics."},
+                "uuid": u1,
+                "timestamp": "2026-12-11T18:00:00Z",
+            },
+            {
+                "parentUuid": u1,
+                "isSidechain": False,
+                "userType": "external",
+                "cwd": str(real_repo),
+                "sessionId": sid,
+                "version": "2.1.7",
+                "type": "assistant",
+                "message": {
+                    "id": "msg_01TURN1A",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5-20250929",
+                    "content": [
+                        {"type": "text", "text": "Running diagnostic suite now."},
+                        {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "pytest -q"}},
+                    ],
+                    "stop_reason": "tool_use",
+                },
+                "uuid": a1,
+                "timestamp": "2026-12-11T18:00:02Z",
+            },
+        ]
+        if not active_lock:
+            records.extend(
+                [
+                    {
+                        "parentUuid": a1,
+                        "isSidechain": False,
+                        "userType": "external",
+                        "cwd": str(real_repo),
+                        "sessionId": sid,
+                        "version": "2.1.7",
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": big_output}],
+                        },
+                        "uuid": u2,
+                        "timestamp": "2026-12-11T18:00:04Z",
+                    },
+                    {
+                        "parentUuid": u2,
+                        "isSidechain": False,
+                        "userType": "external",
+                        "cwd": str(real_repo),
+                        "sessionId": sid,
+                        "version": "2.1.7",
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_01TURN1B",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-5-20250929",
+                            "content": [{"type": "text", "text": "Diagnostics passed; staged_feature.py is ready."}],
+                            "stop_reason": "end_turn",
+                        },
+                        "uuid": a2,
+                        "timestamp": "2026-12-11T18:00:06Z",
+                    },
+                    {
+                        "parentUuid": a2,
+                        "isSidechain": False,
+                        "userType": "external",
+                        "cwd": str(real_repo),
+                        "sessionId": sid,
+                        "version": "2.1.7",
+                        "type": "user",
+                        "message": {"role": "user", "content": f"Verify token {SAMPLE_SECRET} is scrubbed on port."},
+                        "uuid": u3,
+                        "timestamp": "2026-12-11T18:01:00Z",
+                    },
+                    {
+                        "parentUuid": u3,
+                        "isSidechain": False,
+                        "userType": "external",
+                        "cwd": str(real_repo),
+                        "sessionId": sid,
+                        "version": "2.1.7",
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_01TURN2A",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-5-20250929",
+                            "content": [{"type": "text", "text": "Confirmed; ready to port session."}],
+                            "stop_reason": "end_turn",
+                        },
+                        "uuid": a3,
+                        "timestamp": "2026-12-11T18:01:03Z",
+                    },
+                    {"type": "custom-title", "customTitle": "e2e-claude-port", "sessionId": sid},
+                ]
+            )
+        ledger = proj_dir / f"{sid}.jsonl"
+        ledger.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        os.utime(ledger, (past_epoch, past_epoch))
+        idx_doc = {
+            "version": 1,
+            "projectPath": str(real_repo),
+            "entries": [
+                {
+                    "sessionId": sid,
+                    "fullPath": str(ledger),
+                    "fileMtime": int(past_epoch * 1000),
+                    "customTitle": "e2e-claude-port",
+                    "projectPath": str(real_repo),
+                    "isSidechain": False,
+                }
+            ],
+        }
+        (proj_dir / "sessions-index.json").write_text(json.dumps(idx_doc, indent=2) + "\n", encoding="utf-8")
+
+        mem_dir = claude_dir / "projects" / encode_claude_project_slug(src_roots.common_repo_id_path) / "memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "MEMORY.md").write_text("- [Notes](arch.md) — Keep 2PC atomic\n", encoding="utf-8")
+        (mem_dir / "arch.md").write_text("---\nname: Notes\n---\nAlways validate Phase 1C before Phase 2.\n", encoding="utf-8")
+
+        tasks_d = claude_dir / "tasks" / sid
+        tasks_d.mkdir(parents=True, exist_ok=True)
+        (tasks_d / "1.json").write_text(
+            json.dumps({"id": "1", "subject": "Finish E2E verification", "status": "in_progress"}) + "\n",
+            encoding="utf-8",
+        )
+        if include_user_mcp:
+            (home / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"user-priv": {"type": "stdio", "command": "npx", "args": ["-y", "u-mcp"]}}}, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+        return sid
+
+    if src == "codex":
+        sid = "01950000-1111-7000-8000-000000000101"
+        rel_p = f"sessions/2026/03/10/rollout-2026-03-10T12-00-00-{sid}.jsonl"
+        rollout_p = codex_dir / rel_p
+        rollout_p.parent.mkdir(parents=True, exist_ok=True)
+        ts = "2026-03-10T12:00:00.000Z"
+        lines = [
+            {
+                "timestamp": ts,
+                "type": "session_meta",
+                "payload": {
+                    "id": sid,
+                    "session_id": sid,
+                    "timestamp": ts,
+                    "cwd": str(real_repo),
+                    "originator": "codex_cli_rs",
+                    "cli_version": "0.174.0",
+                    "source": "cli",
+                    "model_provider": "openai",
+                    "git": {"commit_hash": "abc1234", "branch": "feat/port-e2e"},
+                },
+            },
+            {
+                "timestamp": ts,
+                "type": "turn_context",
+                "payload": {
+                    "turn_id": "t1",
+                    "cwd": str(real_repo),
+                    "approval_policy": "on-request",
+                    "model": "gpt-5.4",
+                    "effort": "high",
+                    "sandbox_policy": {"type": "workspace-write", "network_access": False},
+                },
+            },
+            {
+                "timestamp": ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"Audit repo and scrub {SAMPLE_SECRET}."}],
+                },
+            },
+            {"timestamp": ts, "type": "event_msg", "payload": {"type": "user_message", "message": "Audit repo"}},
+            {"timestamp": ts, "type": "event_msg", "payload": {"type": "agent_reasoning", "text": "Checking files."}},
+            {
+                "timestamp": ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call_0123456789abcdef01234567",
+                    "arguments": json.dumps({"cmd": "pytest -q"}),
+                },
+            },
+            {
+                "timestamp": ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_0123456789abcdef01234567",
+                    "output": big_output,
+                },
+            },
+            {
+                "timestamp": ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Audit complete; ready to port."}],
+                },
+            },
+            {"timestamp": ts, "type": "event_msg", "payload": {"type": "agent_message", "message": "Audit complete."}},
+        ]
+        rollout_p.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+        os.utime(rollout_p, (past_epoch, past_epoch))
+
+        (codex_dir / "config.toml").write_text(f'[projects."{real_repo}"]\ntrust_level = "trusted"\n', encoding="utf-8")
+        sconn = sqlite3.connect(str(codex_dir / "state_5.sqlite"))
+        sconn.executescript(
+            """
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, git_branch TEXT, git_sha TEXT,
+                model TEXT, reasoning_effort TEXT, sandbox_policy TEXT DEFAULT '{"type":"workspace-write"}',
+                approval_mode TEXT DEFAULT 'on-request', history_mode TEXT DEFAULT 'legacy', name TEXT,
+                updated_at_ms INTEGER, recency_at_ms INTEGER DEFAULT 0, attached_thread_parent_id TEXT
+            );
+            CREATE TABLE backfill_state (id INTEGER PRIMARY KEY, status TEXT DEFAULT 'idle', last_watermark TEXT DEFAULT '');
+            CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT PRIMARY KEY, status TEXT DEFAULT 'completed');
+            CREATE TABLE thread_dynamic_tools (thread_id TEXT NOT NULL, tool_name TEXT NOT NULL, schema_json TEXT DEFAULT '{}');
+            """
+        )
+        old_ms = int((time.time() - 120) * 1000)
+        sconn.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, cwd, title, preview, git_branch, model, reasoning_effort, updated_at_ms, recency_at_ms) "
+            "VALUES (?, ?, ?, ?, 'cli', ?, 'e2e-codex-port', 'Audit repo', 'feat/port-e2e', 'gpt-5.4', 'high', ?, ?)",
+            (sid, str(rollout_p), old_ms // 1000, old_ms // 1000, str(real_repo), old_ms, old_ms),
+        )
+        sconn.execute(
+            "INSERT INTO backfill_state (id, status, last_watermark) VALUES (1, 'idle', ?)",
+            ("sessions/2026/03/09/rollout-2026-03-09T00-00-00-01950000-0000-7000-8000-000000000000.jsonl",),
+        )
+        sconn.commit()
+        sconn.close()
+
+        mconn = sqlite3.connect(str(codex_dir / "memories_1.sqlite"))
+        mconn.execute(
+            "CREATE TABLE stage1_outputs (thread_id TEXT PRIMARY KEY, source_updated_at INTEGER DEFAULT 0, raw_memory TEXT NOT NULL, rollout_summary TEXT NOT NULL, rollout_slug TEXT NOT NULL, generated_at INTEGER DEFAULT 0)"
+        )
+        mconn.execute(
+            "INSERT INTO stage1_outputs (thread_id, raw_memory, rollout_summary, rollout_slug) VALUES (?, 'Use real git worktrees', 'Verified git ops', 'git-ops')",
+            (sid,),
+        )
+        mconn.commit()
+        mconn.close()
+
+        gconn = sqlite3.connect(str(codex_dir / "goals_1.sqlite"))
+        gconn.execute(
+            "CREATE TABLE thread_goals (thread_id TEXT NOT NULL, goal_id TEXT PRIMARY KEY, objective TEXT NOT NULL, status TEXT NOT NULL)"
+        )
+        gconn.execute(
+            "INSERT INTO thread_goals (thread_id, goal_id, objective, status) VALUES (?, 'g1', 'Complete E2E matrix', 'in_progress')",
+            (sid,),
+        )
+        gconn.commit()
+        gconn.close()
+        return sid
+
+    # src == "agy"
+    sid = "7b401ce9-10e1-4ea0-baa2-678179370b4b"
+    app_data = gemini_dir / "antigravity-cli"
+    brain_d = app_data / "brain" / sid
+    (brain_d / ".system_generated" / "logs").mkdir(parents=True, exist_ok=True)
+    (brain_d / "task.md").write_text("- [/] Implement 6-pair E2E suite\n- [x] Seed Agy fixtures\n", encoding="utf-8")
+    (brain_d / "implementation_plan.md").write_text("# Plan\nRun 2PC across all pairs.\n", encoding="utf-8")
+    (brain_d / "walkthrough.md").write_text("# Walkthrough\nVerified plugin validator.\n", encoding="utf-8")
+    steps = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-11T18:00:00Z",
+            "content": f"<USER_REQUEST>Run diagnostics and scrub {SAMPLE_SECRET}</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-11T18:00:02Z",
+            "thinking": "Running pytest check.",
+            "text": "Executing test suite.",
+            "tool_calls": [{"id": "call_agy_1", "name": "run_command", "args": {"CommandLine": "pytest -q"}}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-11T18:00:04Z", "content": big_output},
+        {
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-11T18:00:06Z",
+            "text": "Suite green; ready to port.",
+            "tool_calls": [],
+        },
+    ]
+    log_f = brain_d / ".system_generated" / "logs" / "transcript_full.jsonl"
+    log_f.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+    os.utime(log_f, (past_epoch, past_epoch))
+
+    conv_db = app_data / "conversations" / f"{sid}.db"
+    conv_db.parent.mkdir(parents=True, exist_ok=True)
+    cconn = sqlite3.connect(str(conv_db))
+    cconn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload TEXT)")
+    cconn.execute("INSERT INTO steps (idx, payload) VALUES (0, 'seed')")
+    cconn.commit()
+    cconn.close()
+    os.utime(conv_db, (past_epoch, past_epoch))
+
+    sum_db = gemini_dir / "config" / "conversation_summaries.db"
+    sum_db.parent.mkdir(parents=True, exist_ok=True)
+    uconn = sqlite3.connect(str(sum_db))
+    uconn.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER,
+            last_modified_time TEXT, workspace_uris TEXT, status TEXT, parent_conversation_id TEXT,
+            not_fully_idle INTEGER, killed INTEGER, app_data_dir TEXT
+        )
+        """
+    )
+    uconn.execute(
+        "INSERT INTO conversation_summaries VALUES (?, 'e2e-agy-port', 'Run diagnostics', 4, '2026-12-11T18:00:06Z', ?, 'IDLE', '', 0, 0, ?)",
+        (sid, json.dumps([real_repo.as_uri()]), str(app_data)),
+    )
+    uconn.commit()
+    uconn.close()
+    return sid
+
+
+@pytest.mark.parametrize("src,dst", ALL_SIX_PAIRS)
+def test_e2e_all_six_pairs_keep_isolated_worktree_and_rollback_byte_clean(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    src: VendorId,
+    dst: VendorId,
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / f"repo_{src}_{dst}", src)
+    _seed_vendor_session_and_home(src, repo, hermetic_env)
+    fake_home = hermetic_env["home"]
+    pre_snap = snapshot_tree_sha256(repo, fake_home)
+
+    rc = main(
+        [
+            "port",
+            "--from",
+            src,
+            "--to",
+            dst,
+            "--cwd",
+            str(repo),
+            "--on-source",
+            "keep",
+            "--trust-target",
+            "--yes",
+            "--json",
+        ]
+    )
+    out_raw = capsys.readouterr().out
+    assert rc == 0, f"port failed: {out_raw}"
+    out = json.loads(out_raw)
+
+    assert out["schema_version"] == 2
+    port_id = out["port_id"]
+    assert port_id.startswith("ps-")
+    assert out["direction"] == f"{src}->{dst}"
+    assert len(out["environment_items"]) > 0
+    assert out["counts"]["externalized_blobs"] >= 1
+    assert out["counts"]["redactions"] >= 1
+    assert SAMPLE_SECRET not in out_raw
+
+    # Verify auto worktree created isolated linked worktree on port/<id>/feat/port-e2e with 0-byte porcelain diff
+    expected_wt = repo / ".worktrees" / f"port-{port_id}"
+    assert expected_wt.is_dir()
+    assert out["target"]["target_cwd"] == str(expected_wt)
+    wt_branch = git_run(expected_wt, "symbolic-ref", "--short", "HEAD")
+    assert wt_branch == f"port/{port_id}/feat/port-e2e"
+    assert compute_porcelain_v2_digest(str(expected_wt)) == compute_porcelain_v2_digest(str(repo))
+    assert (expected_wt / ".env.local").is_file()
+    assert (expected_wt / "CLAUDE.local.md").is_file()
+
+    capsule_p = Path(out["capsule_path"])
+    assert capsule_p == expected_wt / ".port_session" / port_id / "capsule.md"
+    assert capsule_p.is_file()
+    assert (expected_wt / ".port_session" / port_id / "manifest.json").is_file()
+    cap_txt = capsule_p.read_text(encoding="utf-8")
+    assert SAMPLE_SECRET not in cap_txt
+    assert "[REDACTED:ANTHROPIC_KEY]" in cap_txt
+    assert out["digests"]["capsule_sha256"] == hashlib.sha256(capsule_p.read_bytes()).hexdigest()
+
+    if dst == "claude":
+        assert out["strategy_executed"] == "hybrid"
+        dst_slug = encode_claude_project_slug(str(expected_wt))
+        assert (hermetic_env["claude_dir"] / "projects" / dst_slug / f"{out['target']['session_id']}.jsonl").is_file()
+    elif dst == "codex":
+        assert out["strategy_executed"] == "hybrid"
+        assert list((hermetic_env["codex_dir"] / "sessions").rglob(f"*{out['target']['session_id']}*.jsonl"))
+    else:
+        assert out["strategy_executed"] == "capsule"
+        assert "| **Strategy**: `capsule`" in cap_txt  # Verified re-rendered after hybrid->capsule!
+        assert (expected_wt / ".agents" / "plugins" / port_id / "plugin.json").is_file()
+
+    rc_rb = main(["rollback", port_id, "--json"])
+    _ = capsys.readouterr()
+    assert rc_rb == 0
+    assert not expected_wt.exists()
+    assert snapshot_tree_sha256(repo, fake_home) == pre_snap
+
+
+@pytest.mark.parametrize("src,dst", ALL_SIX_PAIRS)
+@pytest.mark.parametrize("disposition", ["archive", "delete"])
+def test_e2e_all_six_pairs_archive_and_delete_inplace_and_rollback_byte_clean(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    src: VendorId,
+    dst: VendorId,
+    disposition: str,
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / f"repo_{disposition}_{src}_{dst}", src)
+    sid = _seed_vendor_session_and_home(src, repo, hermetic_env)
+    fake_home = hermetic_env["home"]
+    pre_snap = snapshot_tree_sha256(repo, fake_home)
+
+    rc = main(
+        [
+            "port",
+            "--from",
+            src,
+            "--to",
+            dst,
+            "--cwd",
+            str(repo),
+            "--on-source",
+            disposition,
+            "--confirm-offline-agy-archive",
+            "--trust-target",
+            "--yes",
+            "--json",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["schema_version"] == 2
+    assert out["target"]["target_cwd"] == str(repo)  # in-place reuse
+    assert out["source"]["disposition"] == disposition
+    assert len(out["environment_items"]) > 0
+
+    # Confirm source session was retired from live vendor storage during Phase 2
+    if src == "claude":
+        slug = encode_claude_project_slug(str(repo))
+        assert not (hermetic_env["claude_dir"] / "projects" / slug / f"{sid}.jsonl").exists()
+    elif src == "codex":
+        assert not list((hermetic_env["codex_dir"] / "sessions").rglob(f"*{sid}*.jsonl"))
+    else:
+        assert not (hermetic_env["gemini_dir"] / "antigravity-cli" / "conversations" / f"{sid}.db").exists()
+
+    rc_rb = main(["rollback", out["port_id"], "--json"])
+    _ = capsys.readouterr()
+    assert rc_rb == 0
+    assert snapshot_tree_sha256(repo, fake_home) == pre_snap
+
+
+def test_cli_bare_args_predispatch_and_interactive_tty_wizard(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_wizard", "claude")
+    _seed_vendor_session_and_home("claude", repo, hermetic_env)
+
+    # 1. Bare flag invocation without 'port' subcommand prepends 'port' automatically
+    rc_bare = main(["--from", "claude", "--to", "agy", "--cwd", str(repo), "--yes", "--json"])
+    bare_out = json.loads(capsys.readouterr().out)
+    assert rc_bare == 0 and bare_out["direction"] == "claude->agy"
+    assert main(["rollback", bare_out["port_id"], "--json"]) == 0
+    _ = capsys.readouterr()
+
+    # 2. Empty argv == [] in interactive TTY launches 5-step wizard without IndexError (M-R2-2)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    answers = iter(["1", "codex", "keep", "new", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    launched_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _intercept_child(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(argv, list) and argv and os.path.basename(argv[0]) in ("claude", "codex", "agy") and "--version" not in argv and "plugin" not in argv:
+            launched_cmds.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _intercept_child)
+    assert main([]) == 0
+    _ = capsys.readouterr()
+    assert len(launched_cmds) == 1 and os.path.basename(launched_cmds[0][0]) == "codex"
+
+    # 3. --help / --version exit 0, and invalid argument exits 2 with ERR_INVALID_ARGUMENTS
+    assert main(["--help"]) == 0
+    assert main(["--version"]) == 0
+    _ = capsys.readouterr()
+    assert main(["--unknown-flag", "--json"]) == 2
+    inv_out = json.loads(capsys.readouterr().out)
+    assert inv_out["exit_code"] == 2 and inv_out["error_code"] == "ERR_INVALID_ARGUMENTS"
+
+
+def test_cli_dry_run_inspect_list_history_and_doctor_json_contracts(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_subcmds", "claude")
+    sid = _seed_vendor_session_and_home("claude", repo, hermetic_env)
+    fake_home = hermetic_env["home"]
+    pre_snap = snapshot_tree_sha256(repo, fake_home)
+
+    # 1. --dry-run --json: zero mutations & zero archive dirs created
+    assert main(["port", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--dry-run", "--json"]) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["schema_version"] == 2 and dry_out["port_id"].startswith("ps-")
+    assert not list((hermetic_env["port_home"] / "archives").glob("*"))
+    assert snapshot_tree_sha256(repo, fake_home) == pre_snap
+
+    # 2. inspect <session> --json: read-only readiness report, zero archive dirs created
+    assert main(["inspect", sid, "--from", "claude", "--cwd", str(repo), "--json"]) == 0
+    insp_ses = json.loads(capsys.readouterr().out)
+    assert insp_ses["session_id"] == sid and not list((hermetic_env["port_home"] / "archives").glob("*"))
+
+    # 3. list --all --json & doctor --json
+    assert main(["list", "--all", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert any(item["session_id"] == sid for item in listed)
+
+    assert main(["doctor", "--cwd", str(repo), "--json"]) == 0
+    doc_out = json.loads(capsys.readouterr().out)
+    assert doc_out["ok"] is True and "claude" in doc_out["binaries"]
+
+    # 4. Real port -> history --json -> inspect <port-id> --json
+    assert main(["port", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--yes", "--json"]) == 0
+    real_out = json.loads(capsys.readouterr().out)
+    pid = real_out["port_id"]
+
+    assert main(["history", "--cwd", str(repo), "--all", "--json"]) == 0
+    hist = json.loads(capsys.readouterr().out)
+    assert any(m["port_id"] == pid and m["rolled_back"] is False for m in hist)
+
+    assert main(["inspect", pid, "--cwd", str(repo), "--json"]) == 0
+    insp_port = json.loads(capsys.readouterr().out)
+    assert insp_port["manifest"]["port_id"] == pid
+    assert build_parser().prog == "port-session"
+
+
+def test_active_session_blocked_and_allow_active_clamps(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_active", "claude")
+    _seed_vendor_session_and_home("claude", repo, hermetic_env, active_lock=True)
+
+    # 1. Active session without --allow-active -> exit 2 ERR_SOURCE_SESSION_ACTIVE
+    assert main(["port", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--yes", "--json"]) == 2
+    err1 = json.loads(capsys.readouterr().out)
+    assert err1["exit_code"] == 2 and err1["error_code"] == "ERR_SOURCE_SESSION_ACTIVE"
+
+    # 2. --allow-active + --on-source delete -> exit 2 ERR_ACTIVE_DISPOSITION_FORBIDDEN
+    assert main(["--allow-active", "--on-source", "delete", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--yes", "--json"]) == 2
+    err2 = json.loads(capsys.readouterr().out)
+    assert err2["error_code"] == "ERR_ACTIVE_DISPOSITION_FORBIDDEN"
+
+    # 3. --allow-active + --worktree in-place -> exit 2 ERR_ACTIVE_INPLACE_FORBIDDEN
+    assert main(["--allow-active", "--worktree", "in-place", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--yes", "--json"]) == 2
+    err3 = json.loads(capsys.readouterr().out)
+    assert err3["error_code"] == "ERR_ACTIVE_INPLACE_FORBIDDEN"
+
+    # 4. --allow-active valid snapshot -> clamps keep + new worktree & repairs dangling tool call
+    assert main(["--allow-active", "--from", "claude", "--to", "codex", "--cwd", str(repo), "--yes", "--json"]) == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["source"]["disposition"] == "keep"
+    assert ".worktrees/port-" in ok_out["target"]["target_cwd"]
+    assert "WARN_SOURCE_SESSION_ACTIVE_SNAPSHOT" in ok_out["degradation_codes"]
+    assert "WARN_DANGLING_TOOL_REPAIRED" in ok_out["degradation_codes"]
+
+
+def test_phase_1c_validation_failure_triggers_exit_3_auto_rollback(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _seed_dirty_git_repo(tmp_path / "repo_val_fail", "claude")
+    sid = _seed_vendor_session_and_home("claude", repo, hermetic_env)
+    fake_home = hermetic_env["home"]
+    pre_snap = snapshot_tree_sha256(repo, fake_home)
+
+    def _boom_validate(*_args: Any, **_kwargs: Any) -> None:
+        raise PortSessionError("ERR_TARGET_VALIDATION_FAILED", "Injected Phase 1C validation failure", ExitCode.AUTO_ROLLED_BACK)
+
+    monkeypatch.setattr(AgyAdapter, "validate_target", _boom_validate)
+    rc = main(["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--on-source", "delete", "--yes", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 3
+    assert out["exit_code"] == 3
+    assert out["error_code"] == "ERR_TARGET_VALIDATION_FAILED"
+    assert out["rolled_back"] is True
+
+    # Source session MUST NOT have been deleted (Phase 2 blocked) and workspace/home reverted cleanly
+    slug = encode_claude_project_slug(str(repo))
+    assert (hermetic_env["claude_dir"] / "projects" / slug / f"{sid}.jsonl").is_file()
+    assert snapshot_tree_sha256(repo, fake_home) == pre_snap
+    assert isinstance(Orchestrator(), Orchestrator)
+
+
+def test_supervised_launcher_cleans_pu_plugin_and_auto_rollbacks_fast_crash(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Part A: Normal child exit 0 cleans ephemeral pu-<hex>/ and 0600 settings JSON in finally:
+    repo_ok = _seed_dirty_git_repo(tmp_path / "repo_launch_ok", "claude")
+    _seed_vendor_session_and_home("claude", repo_ok, hermetic_env, include_user_mcp=True)
+    proof_file = tmp_path / "agy_saw_pu.txt"
+    _write_executable(
+        hermetic_env["mock_bin"] / "agy",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then echo "agy 1.5.29"; exit 0; fi\n'
+        'if [ "$1" = "plugin" ] && [ "$2" = "validate" ]; then echo \'{"valid": true, "errors": []}\'; exit 0; fi\n'
+        f'ls "$HOME/.gemini/config/plugins" > "{proof_file}" 2>/dev/null || true\n'
+        "exit 0\n",
+    )
+    rc_ok = main(["port", "--from", "claude", "--to", "agy", "--cwd", str(repo_ok), "--include-user-mcp", "--launch", "--yes", "--json"])
+    out_ok = json.loads(capsys.readouterr().out)
+    pu_ok = f"pu-{out_ok['port_id'][3:]}"
+    assert rc_ok == 0
+    assert pu_ok in proof_file.read_text(encoding="utf-8")  # Existed while supervised child ran!
+    assert not (hermetic_env["gemini_dir"] / "config" / "plugins" / pu_ok).exists()  # Cleaned in finally:!
+
+    # Part B: Fast crash (<5.0s, exit 1) with --on-source archive --auto-rollback-on-crash -> exit 3 & restores source
+    repo_crash = _seed_dirty_git_repo(tmp_path / "repo_launch_crash", "claude")
+    crash_sid = _seed_vendor_session_and_home("claude", repo_crash, hermetic_env, include_user_mcp=True)
+    orig_claude_jsonl = hermetic_env["claude_dir"] / "projects" / encode_claude_project_slug(str(repo_crash)) / f"{crash_sid}.jsonl"
+    assert orig_claude_jsonl.is_file()
+
+    _write_executable(
+        hermetic_env["mock_bin"] / "agy",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then echo "agy 1.5.29"; exit 0; fi\n'
+        'if [ "$1" = "plugin" ] && [ "$2" = "validate" ]; then echo \'{"valid": true, "errors": []}\'; exit 0; fi\n'
+        "exit 1\n",
+    )
+    rc_crash = main(
+        [
+            "port",
+            "--from",
+            "claude",
+            "--to",
+            "agy",
+            "--cwd",
+            str(repo_crash),
+            "--on-source",
+            "archive",
+            "--include-user-mcp",
+            "--auto-rollback-on-crash",
+            "--launch",
+            "--yes",
+            "--json",
+        ]
+    )
+    out_crash = json.loads(capsys.readouterr().out)
+    pu_crash = f"pu-{out_crash['port_id'][3:]}"
+    assert rc_crash == 3
+    assert out_crash["exit_code"] == 3
+    assert out_crash["rolled_back"] is True
+    assert not (hermetic_env["gemini_dir"] / "config" / "plugins" / pu_crash).exists()
+    assert orig_claude_jsonl.is_file()
