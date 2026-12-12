@@ -1053,6 +1053,11 @@ def test_qa_c2_agy_validate_target_exempts_sh_wrapped_mcp_env_warning_only(
                         "url": "https://mcp.acme.example/mcp",
                         "headers": {"Authorization": "Bearer ${ACME_TOKEN}"},
                     },
+                    "plain-stdio": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "@acme/plain"],
+                    },
                 }
             },
             indent=2,
@@ -1075,7 +1080,12 @@ def test_qa_c2_agy_validate_target_exempts_sh_wrapped_mcp_env_warning_only(
                     "severity": "warning",
                     "file": "mcp_config.json",
                     "message": f'server "{short_stdio_name}": ${{LOG_LEVEL:-info}} is passed as is: MCP configs don\'t expand environment variables',
-                }
+                },
+                {
+                    "severity": "warning",
+                    "file": "mcp_config.json",
+                    "message": 'server "bridged-http": ${ACME_TOKEN} isn\'t declared in "variables", so it\'s passed as is',
+                },
             ]
         }
     )
@@ -1100,6 +1110,23 @@ def test_qa_c2_agy_validate_target_exempts_sh_wrapped_mcp_env_warning_only(
     out = json.loads(capsys.readouterr().out)
     assert rc == 0, f"expected sh-wrapped MCP warning exemption, got: {out}"
     assert "--strict" not in seen_agy_args.read_text(encoding="utf-8")
+
+    # Non-/bin/sh server emitting `isn't declared in "variables"` MUST still fail closed with exit 3
+    non_sh_json = json.dumps(
+        {
+            "findings": [
+                {
+                    "severity": "warning",
+                    "file": "mcp_config.json",
+                    "message": 'server "plain-stdio": ${ACME_TOKEN} isn\'t declared in "variables", so it\'s passed as is',
+                }
+            ]
+        }
+    )
+    json_payload_file.write_text(non_sh_json + "\n", encoding="utf-8")
+    rc_non_sh = main(["port", "--from", "claude", "--to", "agy", "--cwd", str(repo), "--yes", "--json"])
+    out_non_sh = json.loads(capsys.readouterr().out)
+    assert rc_non_sh == 3 and out_non_sh["error_code"] == "ERR_TARGET_VALIDATION_FAILED"
 
     # Real non-exempt warning on ps-* MUST still fail closed with exit 3
     _write_executable(

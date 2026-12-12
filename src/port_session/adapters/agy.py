@@ -1869,9 +1869,14 @@ class AgyAdapter:
                                     continue
                                 sev = str(f_item.get("severity") or "").lower()
                                 msg_s = str(f_item.get("message") or "")
+                                msg_low = msg_s.lower()
+                                is_static_env_warn = (
+                                    "mcp configs don't expand environment variables" in msg_low
+                                    or ('isn\'t declared in "variables"' in msg_low and "passed as is" in msg_low)
+                                )
                                 if (
                                     sev == "warning"
-                                    and "mcp configs don't expand environment variables" in msg_s.lower()
+                                    and is_static_env_warn
                                     and f_item.get("file") in (None, "", "mcp_config.json")
                                 ):
                                     m_srv = re.search(r'server\s+"([^"]+)"', msg_s)
