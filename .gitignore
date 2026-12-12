@@ -1,0 +1,22 @@
+# Local machine/work-specific root bundle & generated harnesses (never commit)
+/profiles/
+/user-promote/
+/rules/
+/skills/
+/agents/
+/hooks/hooks.json
+/harnesses/
+/agy-harnesses/
+
+# Runtime state & ephemeral directories
+runtime-home/
+harnesses/*/runtime-home/
+harnesses/*/.caveman-active
+.caveman-active
+
+# Python / tooling / OS noise
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.DS_Store

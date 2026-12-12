@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""codex-harness — Create and manage OpenAI Codex CLI 0.174.0 harness bundles.
+
+Commands:
+  create  --vendor {claude,agy,both} [--from <dir>] [--include-user [PARTS]]
+          [--name <name> | --output <dir>] [--attach <repo>] [--trust] [--dry-run]
+  export  --vendor {claude,agy,both} [--from <dir>] [--include-user [PARTS]]
+          --output <file.harness.json> [--embed-skills | --no-embed-skills]
+  import  <file.harness.json> [--name <name> | --output <dir>] [--attach <repo>] [--trust] [--dry-run]
+  diff    <a.harness.json> <b.harness.json> [--json]
+  list
+  inspect <name-or-path>
+  attach  [dir] [--harness <name-or-path>] [--profile auto|default|contribution] [--trust] [--force]
+  detach  [dir]
+  status  [dir]
+  run     [--harness <name-or-path>] [--profile auto|default|contribution] [--dry-run] [-- <codex-args>...]
+  promote [--harness <name-or-path>] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from codex_harness.cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())
