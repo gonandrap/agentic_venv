@@ -322,23 +322,27 @@ def import_avenv(
         target_path = Path(raw_target_wd).expanduser()
         cleanup_created_root = _find_first_missing_ancestor(target_path)
 
+        # Run preflight binary and capability checks BEFORE any git clone/unpack/reset or directory creation!
+        _prompt_missing_binaries(loaded, install_missing, prompt_fn)
+        _resolve_unmapped_capabilities(
+            seed_harness, to_vendor, loaded.manifest.inactive_items, on_unmapped, prompt_fn
+        )
+
         try:
             if not new_worktree:
                 if "worktree" in eff_parts and loaded.git_dir is not None:
-                    unpack_git_content(
+                    _unpack_git_for_target(
                         loaded.git_dir,
+                        loaded.git_meta,
                         target_path,
+                        ext_dir,
                         clone_if_missing=bool(clone_into is not None or not target_path.exists()),
                         preserve_existing_env_secrets=True,
                     )
                 else:
                     target_path.mkdir(parents=True, exist_ok=True)
 
-                _prompt_missing_binaries(loaded, install_missing, prompt_fn)
                 _prompt_dotenv_set_me(loaded, target_path, install_missing, getpass_fn)
-                _resolve_unmapped_capabilities(
-                    seed_harness, to_vendor, loaded.manifest.inactive_items, on_unmapped, prompt_fn
-                )
 
                 venv_dir, meta = store.create_venv(
                     name=name,
@@ -355,15 +359,13 @@ def import_avenv(
                 _copy_archive_blobs(loaded, venv_dir)
                 return venv_dir, meta
 
-            # new_worktree is True or custom worktree path: validate preflight before creating worktree/venv
-            _prompt_missing_binaries(loaded, install_missing, prompt_fn)
-            _resolve_unmapped_capabilities(
-                seed_harness, to_vendor, loaded.manifest.inactive_items, on_unmapped, prompt_fn
-            )
+            # new_worktree is True or custom worktree path
             if not target_path.exists() and "worktree" in eff_parts and loaded.git_dir is not None:
-                unpack_git_content(
+                _unpack_git_for_target(
                     loaded.git_dir,
+                    loaded.git_meta,
                     target_path,
+                    ext_dir,
                     clone_if_missing=True,
                     preserve_existing_env_secrets=True,
                 )

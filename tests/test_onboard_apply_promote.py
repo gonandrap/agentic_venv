@@ -987,3 +987,120 @@ def test_edge_cases_linked_worktree_apply_selective_parts_and_error_guards(
         with pytest.raises(AgenticVenvError) as exc_prot:
             _assert_not_protected_gemini_path(gemini_dir / prot_rel, gemini_dir)
         assert exc_prot.value.code == "ERR_PROTECTED_PATH"
+
+
+def test_import_avenv_preflight_blocks_before_git_unpack_and_supports_existing_linked_worktree(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    del hermetic_env
+    src_repo, bare_origin = _init_git_repo_with_bare_origin(tmp_path, "preflight_src_repo")
+    (src_repo / "from_archive.py").write_text("FROM_ARCHIVE = True\n", encoding="utf-8")
+    git_run(src_repo, "add", "from_archive.py")
+    git_run(src_repo, "commit", "-m", "archive commit on main")
+
+    sha = "9" * 64
+    unmapped_harness = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000909",
+        src_roots=_make_roots(src_repo),
+        mcp_servers=[
+            MCPServerItem(
+                name="missing_prereq_mcp",
+                scope="workspace",
+                transport="stdio",
+                command="missing-prereq-binary-99999",
+                args=[],
+                sha256=sha,
+            ),
+            MCPServerItem(
+                name="ws_unmapped",
+                scope="workspace",
+                transport="ws",
+                url="wss://unmapped.example.com/mcp",
+                sha256=sha,
+            ),
+        ],
+    )
+    store = VenvStore(home=tmp_path / "preflight_store")
+    store.create_venv("src-main-claude", vendor="claude", workdir=str(src_repo), seed_harness=unmapped_harness)
+    bundle_av = tmp_path / "main_branch_unmapped.avenv"
+    store.export_venv("src-main-claude", bundle_av)
+
+    # Create a separate existing local repo checkout with its own commit + staged + unstaged + untracked edits
+    existing_repo = tmp_path / "existing_local_repo"
+    git_run(tmp_path, "clone", str(bare_origin), str(existing_repo))
+    existing_repo = Path(canonical_path(existing_repo))
+    (existing_repo / "local_committed.py").write_text("LOCAL_ONLY = 1\n", encoding="utf-8")
+    git_run(existing_repo, "add", "local_committed.py")
+    git_run(existing_repo, "commit", "-m", "local commit that must not be reset")
+    (existing_repo / "README.md").write_text("# Local Staged Edit\n", encoding="utf-8")
+    git_run(existing_repo, "add", "README.md")
+    (existing_repo / "src" / "service.py").write_text("def serve() -> str:\n    return 'local-dirty'\n", encoding="utf-8")
+    (existing_repo / "local_untracked_precious.txt").write_text("DO NOT WIPE ME\n", encoding="utf-8")
+
+    pre_existing_snap = _tree_digest(existing_repo)
+    pre_head = git_run(existing_repo, "rev-parse", "HEAD")
+
+    # 1. on_unmapped="fail" with new_worktree=False MUST fail BEFORE unpacking git into existing_repo!
+    with pytest.raises(AgenticVenvError) as exc_fail:
+        import_avenv(
+            store=store,
+            avenv_path=bundle_av,
+            name="blocked-fail",
+            to_vendor="codex",
+            workdir=str(existing_repo),
+            new_worktree=False,
+            on_unmapped="fail",
+        )
+    assert exc_fail.value.code == "ERR_UNMAPPED_CAPABILITY"
+    assert git_run(existing_repo, "rev-parse", "HEAD") == pre_head
+    assert _tree_digest(existing_repo) == pre_existing_snap
+
+    # 2. on_unmapped="ask" -> "a" MUST ALSO fail BEFORE unpacking git into existing_repo!
+    with pytest.raises(AgenticVenvError) as exc_ask_abort:
+        import_avenv(
+            store=store,
+            avenv_path=bundle_av,
+            name="blocked-ask",
+            to_vendor="codex",
+            workdir=str(existing_repo),
+            new_worktree=False,
+            on_unmapped="ask",
+            prompt_fn=lambda _p: "a",
+        )
+    assert exc_ask_abort.value.code == "ERR_UNMAPPED_CAPABILITY"
+    assert _tree_digest(existing_repo) == pre_existing_snap
+
+    # 3. install_missing="ask" -> "a" MUST ALSO fail BEFORE unpacking git into existing_repo!
+    with pytest.raises(AgenticVenvError) as exc_bin_abort:
+        import_avenv(
+            store=store,
+            avenv_path=bundle_av,
+            name="blocked-prereq",
+            to_vendor="codex",
+            workdir=str(existing_repo),
+            new_worktree=False,
+            on_unmapped="skip",
+            install_missing="ask",
+            prompt_fn=lambda _p: "a",
+        )
+    assert exc_bin_abort.value.code == "ERR_MISSING_PREREQUISITE"
+    assert _tree_digest(existing_repo) == pre_existing_snap
+
+    # 4. Importing with new_worktree=False into an EXISTING linked worktree while main is checked out in existing_repo!
+    existing_linked_wt = tmp_path / "existing_linked_wt"
+    git_run(existing_repo, "worktree", "add", "-b", "linked/dev", str(existing_linked_wt))
+    existing_linked_wt = Path(canonical_path(existing_linked_wt))
+
+    _, linked_meta = import_avenv(
+        store=store,
+        avenv_path=bundle_av,
+        name="into-linked-wt",
+        to_vendor="codex",
+        workdir=str(existing_linked_wt),
+        new_worktree=False,
+        on_unmapped="skip",
+    )
+    assert Path(linked_meta.workdir_realpath) == existing_linked_wt
+    assert (existing_linked_wt / "from_archive.py").read_text(encoding="utf-8") == "FROM_ARCHIVE = True\n"
+    assert git_run(existing_linked_wt, "symbolic-ref", "--short", "HEAD") == "linked/dev"
