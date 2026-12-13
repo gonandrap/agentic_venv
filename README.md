@@ -27,7 +27,7 @@ flowchart LR
         STAGE["workspace_staging/overlay (dynamic mount)"]
     end
 
-    subgraph Archive["Deterministic .avenv (USTAR tar.gz + SHA-256)"]
+    subgraph Archive["Deterministic .avenv (PAX tar.gz + SHA-256)"]
         MAN["manifest.json (mode, parts, req_bins, req_envs)"]
         AH["harness/{harness_ir.json, files/**}"]
         AC["content/{content_ir.json, blobs/*, git/*}"]
@@ -74,7 +74,7 @@ agentic-venv doctor --workdir .
 ### 2. Granular `harness | content | both` Export & Semantic Diff
 
 ```bash
-# Sessionless static harness export (superseding harness_exporter; works with ZERO sessions!)
+# Sessionless static harness export (works with ZERO sessions!)
 agentic-venv export harness --from-vendor claude --from-dir . --scope both --include-user skills,mcp -o team-harness.avenv
 
 # Full session + harness + dirty git worktree snapshot from a managed venv
@@ -120,11 +120,11 @@ agentic-venv unpromote av-4f2a --yes
 
 | Vendor | Isolation Mechanism | Auth & Host-Global Handling |
 | :--- | :--- | :--- |
-| **Claude Code (`claude`)** | `CLAUDE_CONFIG_DIR=<venv>/vendor_home/claude`; `--bare` + explicit `--settings` / `--mcp-config` / `--append-system-prompt-file` when `--scope empty\|user`. | Seeds read-only `oauthAccount` + trust flags and symlinks `.credentials.json` without copying user `mcpServers`. |
+| **Claude Code (`claude`)** | `CLAUDE_CONFIG_DIR=<venv>/vendor_home/claude` + `--setting-sources` / `--settings` / `--mcp-config` / `--append-system-prompt-file` (plus macOS Keychain OAuth JSONL-path resume bridge). | Seeds read-only `oauthAccount` + trust flags and symlinks `.credentials.json` without copying user `mcpServers`. |
 | **Codex CLI (`codex`)** | `CODEX_HOME=<venv>/vendor_home/codex`; interactive launches pass `--no-daemon` to prevent global `~/.codex` daemon bleed. | Symlinks `0600` `auth.json` (never exported into `.avenv`); masks unrequested `~/.agents/skills/*` via `[[skills.config]] enabled = false`. |
 | **Antigravity (`agy`)** | Ephemeral `0600` `--settings <venv>/vendor_home/agy-settings.json` + dynamically mounted `.agents/` & `.agentic_venv/capsule.md`. | Zero writes to `~/.gemini/config` (11 protected paths enforced); `doctor`/`inspect`/`run` surface `~/.gemini/*` globals and `--strict-isolation` fails closed (`Exit 2`). |
 
-- **Zero Secret Leakage in `.avenv` Archives:** Bridged credential files (`auth.json`, `.credentials.json`, `.claude.json`, `oauth_creds.json`) are hard-blocked from archives; `.env*` files are converted to `<SET_ME>` key templates while `${ENV_VAR}` symbolic references remain intact; archives validate USTAR path safety and deterministic SHA-256 digests before extraction.
+- **Zero Secret Leakage in `.avenv` Archives:** Bridged credential files (`auth.json`, `.credentials.json`, `.claude.json`, `oauth_creds.json`) are hard-blocked from archives; `.env*` files are converted to `<SET_ME>` key templates while `${ENV_VAR}` symbolic references remain intact; archives validate PAX path safety and deterministic SHA-256 digests before extraction.
 
 ---
 

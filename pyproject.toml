@@ -14,6 +14,9 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 agentic-venv = "agentic_venv.cli:main"
 
+[project.urls]
+Repository = "https://github.com/gonandrap/agentic_venv"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
