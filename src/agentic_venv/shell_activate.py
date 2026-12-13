@@ -58,7 +58,7 @@ def prepare_activation_shims(
     vendor_shim = shim_dir / vendor
     vendor_script = (
         "#!/bin/sh\n"
-        f"exec {shlex.quote(py)} -m agentic_venv.shell_activate "
+        f"exec {shlex.quote(py)} -m agentic_venv _shim-exec "
         f"{shlex.quote(str(real_venv))} {shlex.quote(vendor)} \"$@\"\n"
     )
     atomic_write_0600(vendor_shim, vendor_script)

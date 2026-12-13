@@ -1031,6 +1031,13 @@ def main(argv: list[str] | None = None) -> int:
                             on_unmapped=eff_unmapped,
                         )
                     else:
+                        eff_wd_sw = ns.workdir or src_meta.workdir_realpath
+                        same_inplace_wd = (
+                            not bool(ns.new_worktree)
+                            and ns.clone_into is None
+                            and Path(eff_wd_sw).expanduser().exists()
+                            and canonical_path(eff_wd_sw) == src_meta.workdir_realpath
+                        )
                         with tempfile.TemporaryDirectory(prefix="avenv-create-sw-") as tmp_sw:
                             tmp_av = ensure_dir_0700(Path(tmp_sw)) / "switch.avenv"
                             store.export_venv(src_venv_dir, tmp_av, mode="both", redact=True)
@@ -1039,13 +1046,14 @@ def main(argv: list[str] | None = None) -> int:
                                 avenv_path=tmp_av,
                                 name=ns.name,
                                 to_vendor=eff_vendor,
-                                workdir=ns.workdir or src_meta.workdir_realpath,
+                                workdir=eff_wd_sw,
                                 clone_into=ns.clone_into,
                                 new_worktree=ns.new_worktree,
                                 prefix=prefix_path,
                                 include_parts=parts_set,
                                 on_unmapped=eff_unmapped,
                                 install_missing=eff_install,
+                                skip_git_unpack=same_inplace_wd,
                             )
                 elif src_path.is_file():
                     eff_vendor = (

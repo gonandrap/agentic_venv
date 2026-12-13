@@ -538,7 +538,7 @@ class CodexAdapter:
         if rollout_real:
             try:
                 lsof_proc = subprocess.run(
-                    ["lsof", "-b", "-n", "-P", "-F", "pfan", "--", rollout_real],
+                    ["lsof", "-n", "-P", "-F", "pfan", "--", rollout_real],
                     capture_output=True,
                     text=True,
                     timeout=3,
@@ -1859,7 +1859,7 @@ class CodexAdapter:
         if db_targets:
             try:
                 lsof_proc = subprocess.run(
-                    ["lsof", "-b", "-n", "-P", "-F", "pfa", "--", *db_targets],
+                    ["lsof", "-n", "-P", "-F", "pfa", "--", *db_targets],
                     capture_output=True,
                     text=True,
                     timeout=3,

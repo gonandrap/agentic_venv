@@ -1224,6 +1224,18 @@ def test_cli_unified_create_from_sources_and_vendor_inference(
     assert sw_same_meta["vendor"] == "claude"
     assert sw_same_meta["synced_turn_count"] == 1
 
+    # 6. In-place `create <name> --from <other-venv> --vendor <v> --yes` WITHOUT `--new-worktree` must NOT reset `<workdir>`!
+    (repo / "notes" / "live_uncommitted_after_turn.txt").write_text("do-not-wipe-me\n", encoding="utf-8")
+    (repo / "src" / "app.py").write_text("def compute() -> int:\n    return 999  # live edit\n", encoding="utf-8")
+    pre_inplace_digest = _tree_digest(repo)
+    assert main(["create", "from-venv-inplace-cx", "--from", "from-dir-cl", "--vendor", "codex", "--yes", "--json"]) == 0
+    sw_inplace_meta = json.loads(capsys.readouterr().out)
+    assert sw_inplace_meta["vendor"] == "codex"
+    assert sw_inplace_meta["synced_turn_count"] == 1
+    assert canonical_path(sw_inplace_meta["workdir_realpath"]) == canonical_path(repo)
+    assert _tree_digest(repo) == pre_inplace_digest
+    assert "super-secret-value-999" in (repo / ".env.local").read_text(encoding="utf-8")
+
 
 def test_cli_activate_shim_exec_and_ephemeral_run_zero_disk_changes(
     tmp_path: Path,
@@ -1255,6 +1267,7 @@ def test_cli_activate_shim_exec_and_ephemeral_run_zero_disk_changes(
     assert probe_lines[0] == "act-cl"
     assert canonical_path(probe_lines[1]) == canonical_path(act_venv_dir)
     assert canonical_path(probe_lines[2]) == canonical_path(act_venv_dir / "bin" / "claude")
+    assert "-m agentic_venv _shim-exec" in (act_venv_dir / "bin" / "claude").read_text(encoding="utf-8")
     assert _tree_digest(repo) == baseline_digest  # 0% disk change in workdir!
 
     assert main(["inspect", "act-cl", "--json"]) == 0
@@ -1330,5 +1343,99 @@ def test_cli_activate_shim_exec_and_ephemeral_run_zero_disk_changes(
     # Conflicting positional source + `--from` on `run` fails closed with Exit 2 (`ERR_CONFLICTING_SOURCE`)
     assert main(["run", str(snap_p), "--from", str(repo), "--vendor", "claude"]) == 2
     assert "ERR_CONFLICTING_SOURCE" in capsys.readouterr().err
+
+
+def test_claude_long_workspace_slug_gt_200_chars_syncs_turns_losslessly(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify >200-char workspace slugs (`claude-bootstrap`) sync turns losslessly in both bootstrap and `projects/` modes."""
+    _install_live_turn_mock_clis(hermetic_env["mock_bin"])
+
+    # Guarantee >200-char encoded slug regardless of host TMPDIR length (each component <= 95 chars < NAME_MAX)
+    long_repo = _init_dirty_repo(tmp_path / ("seg_a_" + "x" * 85) / ("seg_b_" + "y" * 85) / "long_slug_repo")
+    assert len(encode_claude_project_slug(str(long_repo))) > 200
+
+    # Seed a 1-turn snapshot from a short path, then import into `long_repo` (>200 slug triggers `claude-bootstrap`)
+    short_repo = _init_dirty_repo(tmp_path / "short_seed")
+    assert main(["create", "seed-short", "--vendor", "claude", "--workdir", str(short_repo), "--scope", "empty", "--json"]) == 0
+    _ = capsys.readouterr()
+    assert main(["activate", "seed-short", "--shell", "sh", "-c", 'claude -p "Seed Turn 1"']) == 0
+    _ = capsys.readouterr()
+    seed_snap = tmp_path / "seed_1turn.avenv"
+    assert main(["export", "session", "seed-short", "-o", str(seed_snap), "--json"]) == 0
+    _ = capsys.readouterr()
+
+    # Case A: Mock `claude` appends directly to `claude-bootstrap/<sid>.jsonl` (no `projects/` dir created)
+    assert main(["create", "long-boot", "--from", str(seed_snap), "--vendor", "claude", "--workdir", str(long_repo), "--yes", "--json"]) == 0
+    boot_meta = json.loads(capsys.readouterr().out)
+    boot_venv_dir = Path(boot_meta["venv_dir"])
+    assert (boot_venv_dir / "vendor_home" / "claude-bootstrap").is_dir()
+
+    assert main(["activate", "long-boot", "--shell", "sh", "-c", 'claude -p "Bootstrap Turn 2"']) == 0
+    _ = capsys.readouterr()
+    boot_c = SessionIR.model_validate_json((boot_venv_dir / "ir" / "content_ir.json").read_text(encoding="utf-8"))
+    assert [t.user_text for t in boot_c.turns] == ["Seed Turn 1", "Bootstrap Turn 2"]
+
+    # Case B: Real-CLI behavior — `--resume <bootstrap_path>` materializes `projects/<trunc-slug>/<new_sid>.jsonl`
+    _write_executable(
+        hermetic_env["mock_bin"] / "claude",
+        f"#!{sys.executable}\n"
+        """import json, os, sys, uuid
+from pathlib import Path
+
+argv = sys.argv[1:]
+if "--version" in argv or "-v" in argv:
+    print("2.1.346 (Claude Code)")
+    raise SystemExit(0)
+
+if "-p" in argv:
+    prompt = argv[argv.index("-p") + 1]
+    cl_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    cwd_real = os.path.realpath(os.getcwd())
+    trunc_slug = ("-" + cwd_real.lstrip("/").replace("/", "-").replace(".", "-"))[:180] + "-hash99"
+    pdir = cl_dir / "projects" / trunc_slug
+    pdir.mkdir(parents=True, exist_ok=True)
+    res_arg = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+    prior_lines = []
+    if res_arg and res_arg.endswith(".jsonl") and Path(res_arg).is_file():
+        sid = "99999999-8888-4777-8666-555555555555"
+        prior_lines = [json.loads(ln) for ln in Path(res_arg).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for pl in prior_lines:
+            pl["sessionId"] = sid
+    else:
+        sid = res_arg or "99999999-8888-4777-8666-555555555555"
+    ledger = pdir / f"{sid}.jsonl"
+    if prior_lines and not ledger.exists():
+        ledger.write_text("\\n".join(json.dumps(r) for r in prior_lines) + "\\n", encoding="utf-8")
+    last_uuid = None
+    if ledger.is_file():
+        for ln in ledger.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                rec = json.loads(ln)
+                if rec.get("type") in ("user", "assistant") and rec.get("uuid"):
+                    last_uuid = rec["uuid"]
+    u_id = str(uuid.uuid4())
+    a_id = str(uuid.uuid4())
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"parentUuid": last_uuid, "isSidechain": False, "userType": "external", "cwd": cwd_real, "sessionId": sid, "version": "2.1.346", "type": "user", "message": {"role": "user", "content": prompt}, "uuid": u_id, "timestamp": "2026-12-12T12:00:00Z"}) + "\\n")
+        fh.write(json.dumps({"parentUuid": u_id, "isSidechain": False, "userType": "external", "cwd": cwd_real, "sessionId": sid, "version": "2.1.346", "type": "assistant", "message": {"id": "msg_x", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": f"Ack {prompt}"}], "stop_reason": "end_turn"}, "uuid": a_id, "timestamp": "2026-12-12T12:00:02Z"}) + "\\n")
+""",
+    )
+    assert main(["create", "long-proj", "--from", str(seed_snap), "--vendor", "claude", "--workdir", str(long_repo), "--yes", "--json"]) == 0
+    proj_meta = json.loads(capsys.readouterr().out)
+    proj_venv_dir = Path(proj_meta["venv_dir"])
+
+    assert main(["activate", "long-proj", "--shell", "sh", "-c", 'claude -p "Projects Turn 2"']) == 0
+    _ = capsys.readouterr()
+    assert main(["activate", "long-proj", "--shell", "sh", "-c", 'claude -p "Projects Turn 3"']) == 0
+    _ = capsys.readouterr()
+
+    proj_vmeta = VenvMetadata.model_validate_json((proj_venv_dir / "venv.json").read_text(encoding="utf-8"))
+    assert proj_vmeta.pinned_session_id == "99999999-8888-4777-8666-555555555555"
+    proj_c = SessionIR.model_validate_json((proj_venv_dir / "ir" / "content_ir.json").read_text(encoding="utf-8"))
+    assert [t.user_text for t in proj_c.turns] == ["Seed Turn 1", "Projects Turn 2", "Projects Turn 3"]
+
 
 

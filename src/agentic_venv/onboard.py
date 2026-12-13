@@ -445,6 +445,7 @@ def switch_venv(
             new_worktree=new_worktree,
             on_unmapped=on_unmapped,
             install_missing="skip",
+            skip_git_unpack=not bool(new_worktree),
         )
 
         src_wd = Path(src_meta.workdir_realpath)

@@ -1829,6 +1829,13 @@ class VenvStore:
         return VenvStore._find_claude_ledger_path(venv_dir, session_id) is not None
 
     @staticmethod
+    def _has_claude_projects_ledger(venv_dir: Path, session_id: str | None) -> bool:
+        if not session_id:
+            return False
+        proj_root = venv_dir / "vendor_home" / "claude" / "projects"
+        return proj_root.is_dir() and any(proj_root.glob(f"*/{session_id}.jsonl"))
+
+    @staticmethod
     def _has_codex_rollout(venv_dir: Path, session_id: str | None) -> bool:
         if not session_id:
             return False
@@ -2042,12 +2049,20 @@ class VenvStore:
                             shutil.move(str(host_aux), str(dst_slug / sid_c))
                         if not pre_host_cl_slug_existed:
                             shutil.rmtree(host_cl_slug_dir, ignore_errors=True)
-                if not self._has_claude_ledger(venv_dir, cur_meta.pinned_session_id):
+                if not self._has_claude_projects_ledger(venv_dir, cur_meta.pinned_session_id):
                     with _isolated_vendor_env(venv_dir):
                         found_cl = ClaudeAdapter().discover_sessions(cur_meta.workdir_realpath, include_all=True)
                     if found_cl:
                         cur_meta.pinned_session_id = found_cl[0].session_id
                         self._save_meta(venv_dir, cur_meta)
+                        cur_st_meta = self._read_staging_meta(venv_dir)
+                        cur_st_meta["claude_resume_arg"] = found_cl[0].session_id
+                        self._write_staging_meta(venv_dir, cur_st_meta)
+                elif cur_meta.pinned_session_id:
+                    cur_st_meta = self._read_staging_meta(venv_dir)
+                    if cur_st_meta.get("claude_resume_arg") != cur_meta.pinned_session_id:
+                        cur_st_meta["claude_resume_arg"] = cur_meta.pinned_session_id
+                        self._write_staging_meta(venv_dir, cur_st_meta)
 
             self.sync_from_live_venv(venv_dir)
 
