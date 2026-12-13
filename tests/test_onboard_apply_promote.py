@@ -1170,3 +1170,87 @@ def test_final_review_apply_preserves_manifest_inactive_origin_and_promote_venv_
     )
     assert any(p.endswith("AGENTS.md") for p in journal.created_paths)
 
+
+def test_import_avenv_skip_git_unpack_preserves_existing_workdir_zero_disk(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """When skip_git_unpack=True (and clone_into is None and not new_worktree), import_avenv leaves workdir 100% untouched."""
+    del hermetic_env
+    repo_a, bare_origin = _init_git_repo_with_bare_origin(tmp_path, "snap_src_repo")
+    git_run(repo_a, "checkout", "-b", "feat/ephemeral-snap")
+    (repo_a / "src" / "snap_only.py").write_text("SNAP = 1\n", encoding="utf-8")
+    git_run(repo_a, "add", "src/snap_only.py")
+    git_run(repo_a, "commit", "-m", "unpushed snap commit")
+    (repo_a / "dirty_untracked.txt").write_text("do not unpack onto existing workdir\n", encoding="utf-8")
+    (repo_a / ".gitignore").write_text(".env*\n", encoding="utf-8")
+    (repo_a / ".env.local").write_text("API_SECRET=sk-ant-api03-SNAPSECRET1234567890\n", encoding="utf-8")
+
+    sha = "7" * 64
+    seed_h = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000888",
+        src_roots=_make_roots(repo_a),
+        rules=[
+            RuleItem(
+                logical_name="CLAUDE.md",
+                source_abs_path=str(repo_a / "CLAUDE.md"),
+                body_markdown="# Ephemeral Snapshot Rule\n",
+                sha256=sha,
+                source_scope="workspace_root",
+            )
+        ],
+    )
+    store_src = VenvStore(home=tmp_path / "store_src")
+    store_src.create_venv(
+        "src-snap",
+        vendor="claude",
+        workdir=str(repo_a),
+        seed_harness=seed_h,
+        seed_content=_seed_two_turns(repo_a),
+    )
+    snap_avenv = tmp_path / "ephemeral.avenv"
+    store_src.export_venv("src-snap", snap_avenv)
+    assert read_avenv_archive(snap_avenv, tmp_path / "verify_git_pack").git_dir is not None
+
+    # Create existing checkout repo_b on main with its own .env.local (mode 0644)
+    repo_b = tmp_path / "existing_checkout_b"
+    git_run(tmp_path, "clone", str(bare_origin), str(repo_b))
+    repo_b = Path(canonical_path(repo_b))
+    (repo_b / ".env.local").write_text("LOCAL_DEV=keep_me\n", encoding="utf-8")
+    os.chmod(repo_b / ".env.local", 0o644)
+    pre_b_head = git_run(repo_b, "rev-parse", "HEAD")
+    pre_b_digest = _tree_digest(repo_b)
+
+    store_dst = VenvStore(home=tmp_path / "store_dst")
+    imp_dir, imp_meta = import_avenv(
+        store=store_dst,
+        avenv_path=snap_avenv,
+        name="ephemeral-imported",
+        to_vendor="claude",
+        workdir=str(repo_b),
+        skip_git_unpack=True,
+        install_missing="ask",
+        getpass_fn=lambda _p: "SHOULD_NOT_BE_CALLED",
+    )
+    assert git_run(repo_b, "rev-parse", "HEAD") == pre_b_head
+    assert not (repo_b / "src" / "snap_only.py").exists()
+    assert not (repo_b / "dirty_untracked.txt").exists()
+    assert _tree_digest(repo_b) == pre_b_digest
+    assert imp_meta.seeded_turn_count == 2
+    imp_h = EnvironmentBundle.model_validate_json((imp_dir / "ir" / "harness_ir.json").read_text(encoding="utf-8"))
+    assert len(imp_h.rules) == 1
+
+    # When clone_into IS explicitly supplied, git state IS unpacked even if skip_git_unpack=True
+    explicit_clone = tmp_path / "explicit_clone_b"
+    _, clone_meta = import_avenv(
+        store=store_dst,
+        avenv_path=snap_avenv,
+        name="explicit-clone-imported",
+        to_vendor="claude",
+        clone_into=str(explicit_clone),
+        skip_git_unpack=True,
+    )
+    assert (Path(clone_meta.workdir_realpath) / "src" / "snap_only.py").is_file()
+    assert (Path(clone_meta.workdir_realpath) / "dirty_untracked.txt").is_file()
+
+
