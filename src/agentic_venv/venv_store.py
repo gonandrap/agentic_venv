@@ -131,17 +131,46 @@ def _temp_environ(overrides: dict[str, str | None]) -> Iterator[None]:
                 os.environ[k] = prev
 
 
+def _strip_dir_from_path(raw_path: str, target_dir: Path) -> str:
+    if not raw_path:
+        return ""
+    raw_t = os.path.normpath(str(target_dir))
+    try:
+        canon_t = canonical_path(target_dir)
+    except OSError:
+        canon_t = raw_t
+    kept: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        norm_e = os.path.normpath(entry)
+        if norm_e == raw_t or norm_e == canon_t:
+            continue
+        try:
+            if canonical_path(entry) == canon_t:
+                continue
+        except OSError:
+            pass
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 @contextlib.contextmanager
 def _isolated_vendor_env(venv_dir: Path) -> Iterator[dict[str, str]]:
     claude_cfg = ensure_dir_0700(venv_dir / "vendor_home" / "claude")
     codex_cfg = ensure_dir_0700(venv_dir / "vendor_home" / "codex")
     claude_tmp = ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp")
+    cleaned_path = _strip_dir_from_path(os.environ.get("PATH", ""), venv_dir / "bin")
+    active_dir = os.environ.get("AGENTIC_VENV_DIR", "").strip()
+    if active_dir:
+        cleaned_path = _strip_dir_from_path(cleaned_path, Path(active_dir) / "bin")
     overrides: dict[str, str] = {
         "CLAUDE_CONFIG_DIR": str(claude_cfg),
         "CODEX_HOME": str(codex_cfg),
         "CLAUDE_CODE_TMPDIR": str(claude_tmp),
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "PATH": cleaned_path,
     }
     with _temp_environ(overrides):  # type: ignore[arg-type]
         yield overrides
@@ -1936,7 +1965,10 @@ class VenvStore:
                         argv.extend(extra)
                     else:
                         ex_pos = extra.index("exec")
-                        argv.extend([*extra[:ex_pos], *extra[ex_pos + 1 :]])
+                        rem_extra = [*extra[:ex_pos], *extra[ex_pos + 1 :]]
+                        if has_rollout and meta.pinned_session_id and "resume" not in rem_extra:
+                            argv.extend(["resume", meta.pinned_session_id])
+                        argv.extend(rem_extra)
                 else:
                     argv = [exe, "--no-daemon", "-C", meta.workdir_realpath, *cli_flags]
                     if has_rollout and meta.pinned_session_id:

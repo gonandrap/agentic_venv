@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import sqlite3
 import stat
 import sys
@@ -37,6 +38,30 @@ from agentic_venv.utils.paths import canonical_path, encode_claude_project_slug,
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _tree_digest(root: Path) -> dict[str, str]:
+    """Snapshot relative path -> sha256 across a directory tree (including .git/info/exclude) to prove 0% disk change."""
+    snap: dict[str, str] = {}
+    for cur_root, dnames, fnames in os.walk(root, followlinks=False):
+        dnames.sort()
+        rel_dir = Path(cur_root).relative_to(root).as_posix()
+        snap[f"dir:{rel_dir}"] = "dir"
+        for fn in sorted(fnames):
+            fp = Path(cur_root) / fn
+            rel_f = fp.relative_to(root).as_posix()
+            if os.path.islink(fp):
+                snap[f"link:{rel_f}"] = os.readlink(fp)
+            elif fp.is_file():
+                snap[f"file:{rel_f}"] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return snap
+
+
+def _vendor_turn_cmd(vendor: VendorId, prompt: str) -> str:
+    q = shlex.quote(prompt)
+    if vendor == "codex":
+        return f"codex exec {q}"
+    return f"{vendor} -p {q}"
 
 
 def _init_dirty_repo(repo_dir: Path) -> Path:
@@ -467,10 +492,10 @@ def test_export_sessionless_harness_selective_user_scope_and_diff(
     loaded_h2 = read_avenv_archive(h2_avenv, tmp_path / "ext_h2")
     assert loaded_h2.manifest.bundle_sha256 == loaded_h.manifest.bundle_sha256
 
-    # 4. Create a managed venv from `h.avenv`, run a headless turn, then test `export session` & `export content`
+    # 4. Create a managed venv from `h.avenv`, run a headless turn via `activate -c`, then test `export session` & `export content`
     assert main(["create", "dev-cl", "--vendor", "claude", "--workdir", str(repo), "--from-file", str(h_avenv), "--json"]) == 0
     _ = capsys.readouterr()
-    assert main(["run", "dev-cl", "--headless", "Implement initial check", "--json"]) == 0
+    assert main(["activate", "dev-cl", "--shell", "sh", "-c", 'claude -p "Implement initial check"']) == 0
     _ = capsys.readouterr()
 
     s_avenv = tmp_path / "s.avenv"
@@ -543,16 +568,16 @@ def test_cli_full_lifecycle_commands(
     insp_v = json.loads(capsys.readouterr().out)
     assert insp_v["kind"] == "venv" and insp_v["counts"]["mcp_servers"] == 2
 
-    # 2. `run` (--strict-isolation blocks when ~/.gemini/GEMINI.md exists; `-- <extra-args>` forwards cleanly)
+    # 2. `activate` (--strict-isolation blocks when ~/.gemini/GEMINI.md exists; vendor CLI inside subshell forwards flags cleanly)
     (gemini_dir / "GEMINI.md").write_text("# Leaked Host Rule\n", encoding="utf-8")
-    assert main(["run", "empty-agy", "--strict-isolation", "--json"]) == 2
+    assert main(["activate", "empty-agy", "--strict-isolation", "--json"]) == 2
     strict_err = json.loads(capsys.readouterr().out)
     assert strict_err["error_code"] == "ERR_STRICT_ISOLATION_VIOLATION"
     (gemini_dir / "GEMINI.md").unlink()
 
     cap_file = tmp_path / "captured_argv.json"
     monkeypatch.setenv("AVENV_TEST_CAPTURE_ARGV", str(cap_file))
-    assert main(["run", "proj-cl", "--headless", "Run Turn 1", "--", "--verbose"]) == 0
+    assert main(["activate", "proj-cl", "--shell", "sh", "-c", 'claude -p "Run Turn 1" --verbose']) == 0
     _ = capsys.readouterr()
     cap_doc = json.loads(cap_file.read_text(encoding="utf-8"))
     assert "--verbose" in cap_doc["argv"]
@@ -615,7 +640,7 @@ def test_cli_full_lifecycle_commands(
     assert (clone_dir / "notes" / "untracked_plan.md").is_file()
 
     # 4. `switch` (--no-copy-env-secrets) + `apply` + `rollback` (on managed venv)
-    assert main(["run", "imp-cx", "--headless", "Run Turn 2 on Codex", "--json"]) == 0
+    assert main(["activate", "imp-cx", "--shell", "sh", "-c", 'codex exec "Run Turn 2 on Codex"']) == 0
     _ = capsys.readouterr()
     delta_avenv = tmp_path / "cx_delta.avenv"
     assert main(["export", "content", "imp-cx", "-o", str(delta_avenv), "--json"]) == 0
@@ -881,7 +906,7 @@ def test_hermetic_three_origin_circular_round_trip_matrix(
     else:
         assert hop1_meta["inactive_items"] == []
 
-    assert main(["run", hop1, "--headless", "ORIGIN-CODE-1", "--json"]) == 0
+    assert main(["activate", hop1, "--shell", "sh", "-c", _vendor_turn_cmd(v1, "ORIGIN-CODE-1")]) == 0
     _ = capsys.readouterr()
     hop1_h = EnvironmentBundle.model_validate_json((hop1_venv_dir / "ir" / "harness_ir.json").read_text(encoding="utf-8"))
 
@@ -897,7 +922,7 @@ def test_hermetic_three_origin_circular_round_trip_matrix(
     hop2_wd = Path(hop2_meta["workdir_realpath"])
     (hop2_wd / "src" / "hop2_dirty.py").write_text("HOP2_ADDED = True\n", encoding="utf-8")
     (hop2_wd / "src" / "app.py").write_text("def compute() -> int:\n    return 4  # hop2 edit\n", encoding="utf-8")
-    assert main(["run", hop2, "--headless", "HOP2-CODE-2", "--json"]) == 0
+    assert main(["activate", hop2, "--shell", "sh", "-c", _vendor_turn_cmd(v2, "HOP2-CODE-2")]) == 0
     _ = capsys.readouterr()
 
     # --- HOP 3 (v3): export .avenv + import --clone-into, simulate Turn-3 ("HOP3-CODE-3") + task status update ---
@@ -933,7 +958,7 @@ def test_hermetic_three_origin_circular_round_trip_matrix(
         assert hop3_meta["inactive_items"] == []
 
     monkeypatch.setenv("AVENV_COMPLETE_TASK", "1")
-    assert main(["run", hop3, "--headless", "HOP3-CODE-3", "--json"]) == 0
+    assert main(["activate", hop3, "--shell", "sh", "-c", _vendor_turn_cmd(v3, "HOP3-CODE-3")]) == 0
     _ = capsys.readouterr()
     monkeypatch.delenv("AVENV_COMPLETE_TASK", raising=False)
 
@@ -1069,20 +1094,17 @@ def test_final_review_cli_run_double_dash_option_value_and_export_project_perm_i
     gemini_dir = hermetic_env["gemini_dir"]
     repo = _init_dirty_repo(tmp_path / "fr_cli_repo")
 
-    # 1. `["run", name, "--headless", "--"]` must treat `"--"` as the value of `--headless`, NOT passthrough separator!
-    assert main(["create", "dash-cl", "--vendor", "claude", "--workdir", str(repo), "--scope", "empty", "--json"]) == 0
-    _ = capsys.readouterr()
-
+    # 1. Ephemeral `["run", "--vendor", "claude", "-p", str(repo), "--headless", "--"]` treats `"--"` as `--headless` value!
     cap_f = tmp_path / "cap_dash.json"
     monkeypatch.setenv("AVENV_TEST_CAPTURE_ARGV", str(cap_f))
-    assert main(["run", "dash-cl", "--headless", "--"]) == 0
+    assert main(["run", "--vendor", "claude", "-p", str(repo), "--headless", "--"]) == 0
     _ = capsys.readouterr()
     cap_1 = json.loads(cap_f.read_text(encoding="utf-8"))
     p_idx = cap_1["argv"].index("-p")
     assert cap_1["argv"][p_idx + 1] == "--"
 
-    # And `["run", name, "--headless", "--", "--", "--verbose"]` passes both prompt "--" and extra "--verbose"
-    assert main(["run", "dash-cl", "--headless", "--", "--", "--verbose"]) == 0
+    # And `["run", "--from", str(repo), "--vendor", "claude", "--headless", "--", "--", "--verbose"]` passes both "--" and "--verbose"
+    assert main(["run", "--from", str(repo), "--vendor", "claude", "--headless", "--", "--", "--verbose"]) == 0
     _ = capsys.readouterr()
     cap_2 = json.loads(cap_f.read_text(encoding="utf-8"))
     p2_idx = cap_2["argv"].index("-p")
@@ -1111,4 +1133,202 @@ def test_final_review_cli_run_double_dash_option_value_and_export_project_perm_i
     loaded_cl = read_avenv_archive(cl_exp, tmp_path / "ext_cl_proj")
     assert loaded_ag.harness_ir is not None and loaded_ag.harness_ir.permissions == PermissionProfile()
     assert loaded_cl.harness_ir is not None and loaded_cl.harness_ir.permissions == PermissionProfile()
+
+
+def test_cli_unified_create_from_sources_and_vendor_inference(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `create <name> --from <snap.avenv | venv | dir>` dispatch, optional `--vendor`, and fail-closed guards."""
+    _install_live_turn_mock_clis(hermetic_env["mock_bin"])
+    repo = _init_dirty_repo(tmp_path / "unified_create_repo")
+    (repo / "CLAUDE.md").write_text("# Unified Create Rule\nKeep host clean.\n", encoding="utf-8")
+
+    # 1. Missing --vendor on empty or directory-seeded create fails closed with Exit 2
+    assert main(["create", "no-vendor-empty", "--workdir", str(repo), "--json"]) == 2
+    err_empty = json.loads(capsys.readouterr().out)
+    assert err_empty["exit_code"] == 2
+
+    assert main(["create", "no-vendor-dir", "--from", str(repo), "--json"]) == 2
+    err_dir = json.loads(capsys.readouterr().out)
+    assert err_dir["exit_code"] == 2
+
+    # Empty --from, nonexistent --from, and conflicting --from + --from-dir / --from-file fail closed with Exit 2
+    assert main(["create", "bad-empty-from", "--from", "   ", "--vendor", "claude"]) == 2
+    _ = capsys.readouterr()
+    assert main(["create", "bad-missing-from", "--from", "does-not-exist-xyz", "--vendor", "claude"]) == 2
+    assert "ERR_SOURCE_NOT_FOUND" in capsys.readouterr().err
+    assert main(["create", "bad-conflict-dir", "--from", str(repo), "--from-dir", str(repo), "--vendor", "claude"]) == 2
+    _ = capsys.readouterr()
+
+    # 2. `create <name> --from <dir> --vendor claude` seeds project rules (defaults scope to project)
+    assert main(["create", "from-dir-cl", "--from", str(repo), "--vendor", "claude", "--json"]) == 0
+    dir_meta = json.loads(capsys.readouterr().out)
+    assert dir_meta["vendor"] == "claude"
+    dir_h = EnvironmentBundle.model_validate_json((Path(dir_meta["venv_dir"]) / "ir" / "harness_ir.json").read_text(encoding="utf-8"))
+    assert any(r.logical_name == "CLAUDE.md" for r in dir_h.rules)
+
+    # Record a turn in `from-dir-cl` and export `.avenv`
+    assert main(["activate", "from-dir-cl", "--shell", "sh", "-c", 'claude -p "Seed turn for archive"']) == 0
+    _ = capsys.readouterr()
+    snap_avenv = tmp_path / "seed_snap.avenv"
+    assert main(["export", "session", "from-dir-cl", "-o", str(snap_avenv), "--json"]) == 0
+    _ = capsys.readouterr()
+
+    # Conflicting --from + --from-file fails closed with Exit 2
+    assert main(["create", "bad-conflict-file", "--from", str(snap_avenv), "--from-file", str(snap_avenv)]) == 2
+    _ = capsys.readouterr()
+
+    # 3. `create <name> --from <snap.avenv>` WITHOUT `--vendor` defaults vendor to `manifest.source_vendor` ("claude")!
+    clone_default = tmp_path / "clone_default_vendor"
+    assert main(["create", "from-snap-default", "--from", str(snap_avenv), "--clone-into", str(clone_default), "--yes", "--json"]) == 0
+    snap_def_meta = json.loads(capsys.readouterr().out)
+    assert snap_def_meta["vendor"] == "claude"
+    assert snap_def_meta["synced_turn_count"] == 1
+
+    # 4. `create <name> --from <snap.avenv> --vendor codex` translates into explicit vendor
+    clone_cx = tmp_path / "clone_explicit_codex"
+    assert (
+        main(
+            [
+                "create",
+                "from-snap-cx",
+                "--from",
+                str(snap_avenv),
+                "--vendor",
+                "codex",
+                "--clone-into",
+                str(clone_cx),
+                "--on-unmapped",
+                "skip",
+                "--yes",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    snap_cx_meta = json.loads(capsys.readouterr().out)
+    assert snap_cx_meta["vendor"] == "codex"
+    assert snap_cx_meta["synced_turn_count"] == 1
+
+    # 5. `create <name> --from <other-venv> --vendor agy --yes` delegates to `switch_venv` (and omitting --vendor keeps source vendor)
+    assert main(["create", "from-venv-agy", "--from", "from-dir-cl", "--vendor", "agy", "--new-worktree", "--yes", "--json"]) == 0
+    sw_agy_meta = json.loads(capsys.readouterr().out)
+    assert sw_agy_meta["vendor"] == "agy"
+    assert sw_agy_meta["synced_turn_count"] == 1
+    assert [h["vendor"] for h in sw_agy_meta["lineage"]] == ["claude", "agy"]
+
+    assert main(["create", "from-venv-same", "--from", "from-dir-cl", "--new-worktree", "--yes", "--json"]) == 0
+    sw_same_meta = json.loads(capsys.readouterr().out)
+    assert sw_same_meta["vendor"] == "claude"
+    assert sw_same_meta["synced_turn_count"] == 1
+
+
+def test_cli_activate_shim_exec_and_ephemeral_run_zero_disk_changes(
+    tmp_path: Path,
+    hermetic_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI `activate`, hidden `_shim-exec` flag passthrough, ephemeral `run`, and 0% workdir disk change."""
+    _install_live_turn_mock_clis(hermetic_env["mock_bin"])
+    repo = _init_dirty_repo(tmp_path / "zero_disk_cli_repo")
+    (repo / "CLAUDE.md").write_text("# Zero Disk Rule\nNever touch workdir.\n", encoding="utf-8")
+    baseline_digest = _tree_digest(repo)
+
+    # 1. Persisted `create` + `activate <name> -c "<vendor> ..."` via `main()`
+    assert main(["create", "act-cl", "--from", str(repo), "--vendor", "claude", "--json"]) == 0
+    act_meta = json.loads(capsys.readouterr().out)
+    act_venv_dir = Path(act_meta["venv_dir"])
+    assert _tree_digest(repo) == baseline_digest
+
+    env_probe = tmp_path / "act_env_probe.txt"
+    act_cmd = (
+        f'printf "%s\\n%s\\n%s\\n" "$AGENTIC_VENV" "$AGENTIC_VENV_DIR" "$(command -v claude)" > "{env_probe}" && '
+        'claude -p "Turn inside activated shell"'
+    )
+    assert main(["activate", "act-cl", "--shell", "sh", "-c", act_cmd]) == 0
+    _ = capsys.readouterr()
+
+    probe_lines = env_probe.read_text(encoding="utf-8").splitlines()
+    assert probe_lines[0] == "act-cl"
+    assert canonical_path(probe_lines[1]) == canonical_path(act_venv_dir)
+    assert canonical_path(probe_lines[2]) == canonical_path(act_venv_dir / "bin" / "claude")
+    assert _tree_digest(repo) == baseline_digest  # 0% disk change in workdir!
+
+    assert main(["inspect", "act-cl", "--json"]) == 0
+    insp_after_act = json.loads(capsys.readouterr().out)
+    assert insp_after_act["synced_turn_count"] == 1
+
+    # Nested `activate` blocked with Exit 2 unless `--allow-nested` is supplied
+    monkeypatch.setenv("AGENTIC_VENV", "outer-venv")
+    assert main(["activate", "act-cl", "--shell", "sh", "-c", "true"]) == 2
+    assert "outer-venv" in capsys.readouterr().err
+    assert main(["activate", "act-cl", "--shell", "sh", "-c", "true", "--allow-nested"]) == 0
+    _ = capsys.readouterr()
+    monkeypatch.delenv("AGENTIC_VENV", raising=False)
+
+    # 2. Hidden `_shim-exec` intercepted BEFORE argparse so `-p`, `--help`, `--version`, `--model`, `--` never get eaten!
+    cap_shim = tmp_path / "cap_shim_exec.json"
+    monkeypatch.setenv("AVENV_TEST_CAPTURE_ARGV", str(cap_shim))
+    # Note: mock `claude` exits 0 on `--version` unless we pass flags mock claude records; test `--help`, `-p`, `--model`, `--`!
+    rc_shim = main(
+        [
+            "_shim-exec",
+            str(act_venv_dir),
+            "claude",
+            "-p",
+            "Shim direct turn",
+            "--help",
+            "--model",
+            "claude-sonnet-4-6",
+            "--",
+            "--vendor-tail",
+        ]
+    )
+    assert rc_shim == 0
+    _ = capsys.readouterr()
+    shim_captured = json.loads(cap_shim.read_text(encoding="utf-8"))
+    assert "--help" in shim_captured["argv"]
+    assert "--model" in shim_captured["argv"]
+    assert "--vendor-tail" in shim_captured["argv"]
+    monkeypatch.delenv("AVENV_TEST_CAPTURE_ARGV", raising=False)
+    assert _tree_digest(repo) == baseline_digest
+
+    # 3. `run <persisted-name>` fails closed with Exit 2 and guidance to use `activate <persisted-name>`
+    assert main(["run", "act-cl"]) == 2
+    persisted_err = capsys.readouterr().err
+    assert "activate act-cl" in persisted_err
+
+    # 4. Ephemeral `run <snap.avenv> --vendor <v> --headless "..."` and `run --vendor <v> --from-dir <dir> --headless "..."`
+    snap_p = tmp_path / "act_cl.avenv"
+    assert main(["export", "session", "act-cl", "-o", str(snap_p), "--json"]) == 0
+    _ = capsys.readouterr()
+
+    clean_target = tmp_path / "clean_ephemeral_target"
+    clean_target.mkdir(parents=True, exist_ok=True)
+    git_run(clean_target, "init", "-b", "main")
+    (clean_target / "hello.py").write_text("x = 1\n", encoding="utf-8")
+    git_run(clean_target, "add", "hello.py")
+    git_run(clean_target, "commit", "-m", "init clean target")
+    clean_target_digest = _tree_digest(clean_target)
+
+    assert main(["run", str(snap_p), "--vendor", "codex", "-p", str(clean_target), "--headless", "Ephemeral archive check"]) == 0
+    _ = capsys.readouterr()
+    assert _tree_digest(clean_target) == clean_target_digest  # 0% disk change even when snap_p contains dirty worktree patches!
+
+    assert main(["run", "--vendor", "agy", "--from-dir", str(repo), "--headless", "Ephemeral from-dir check"]) == 0
+    _ = capsys.readouterr()
+    assert _tree_digest(repo) == baseline_digest  # 0% disk change on repo!
+
+    # `list` contains ONLY persisted `act-cl` — zero ephemeral entries!
+    assert main(["list", "--json"]) == 0
+    listed_after_ephemeral = json.loads(capsys.readouterr().out)
+    assert [v["name"] for v in listed_after_ephemeral] == ["act-cl"]
+
+    # Conflicting positional source + `--from` on `run` fails closed with Exit 2 (`ERR_CONFLICTING_SOURCE`)
+    assert main(["run", str(snap_p), "--from", str(repo), "--vendor", "claude"]) == 2
+    assert "ERR_CONFLICTING_SOURCE" in capsys.readouterr().err
+
 

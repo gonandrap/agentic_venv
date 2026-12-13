@@ -48,8 +48,10 @@ from agentic_venv.selectors import (
     filter_environment_bundle,
     parse_part_tokens,
 )
+from agentic_venv.shell_activate import activate_venv, run_ephemeral, shim_cli_entry
 from agentic_venv.utils.paths import canonical_path, ensure_dir_0700, resolve_git_roots
 from agentic_venv.venv_store import (
+    _SAFE_VENV_NAME_RE,
     VenvStore,
     _get_adapter,
     _isolated_vendor_env,
@@ -60,7 +62,9 @@ from agentic_venv.venv_store import (
 _SUBCOMMANDS = frozenset(
     {
         "create",
+        "activate",
         "run",
+        "_shim-exec",
         "list",
         "inspect",
         "destroy",
@@ -105,26 +109,51 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", parser_class=_PortArgumentParser)
 
     # 1. `create`
-    p_create = subparsers.add_parser("create", help="Create an isolated vendor-bound virtual environment.")
+    p_create = subparsers.add_parser("create", help="Create a persisted isolated vendor-bound virtual environment.")
     p_create.add_argument("name", help="Virtual environment name.")
-    p_create.add_argument("--vendor", "--to", dest="vendor", choices=["claude", "codex", "agy"], required=True)
+    p_create.add_argument("--vendor", "--to", dest="vendor", choices=["claude", "codex", "agy"], default=None)
+    p_create.add_argument("--from", dest="from_source", default=None, help="Seed from .avenv archive, existing venv, or directory.")
     p_create.add_argument("--workdir", "--cwd", dest="workdir", default=None)
+    p_create.add_argument("--clone-into", dest="clone_into", default=None)
     p_create.add_argument("--new-worktree", dest="new_worktree", nargs="?", const=True, default=False)
     p_create.add_argument("--from-vendor", dest="from_vendor", choices=["claude", "codex", "agy"], default=None)
     p_create.add_argument("--from-dir", dest="from_dir", default=None)
     p_create.add_argument("--scope", choices=["empty", "project", "user", "both"], default=None)
     p_create.add_argument("--include-user", dest="include_user", default=None)
-    p_create.add_argument("--parts", default=None)
+    p_create.add_argument("--parts", "--include", dest="parts", default=None)
     p_create.add_argument("--from-file", dest="from_file", default=None)
+    p_create.add_argument("--on-unmapped", dest="on_unmapped", choices=["ask", "skip", "fail"], default=None)
+    p_create.add_argument("--install-missing", dest="install_missing", choices=["ask", "auto", "skip"], default=None)
     p_create.add_argument("-p", "--prefix", dest="prefix", default=None)
+    p_create.add_argument("-y", "--yes", dest="yes", action="store_true")
     p_create.add_argument("--json", dest="json_output", action="store_true")
 
-    # 2. `run`
-    p_run = subparsers.add_parser("run", help="Launch or resume the isolated vendor CLI inside a venv.")
-    p_run.add_argument("name", nargs="?", default=None, help="Virtual environment name.")
-    p_run.add_argument("-p", "--prefix", dest="prefix", default=None)
-    p_run.add_argument("--headless", default=None, help="Execute single headless prompt and sync turns.")
+    # 2. `activate`
+    p_act = subparsers.add_parser("activate", help="Enter a Conda-style isolated subshell bound to a persisted venv.")
+    p_act.add_argument("name", help="Persisted virtual environment name (or path).")
+    p_act.add_argument("--shell", default=None, help="Shell executable to spawn (defaults to $SHELL or /bin/sh).")
+    p_act.add_argument("-c", "--command", dest="command", default=None, help="Execute command inside activated subshell and exit.")
+    p_act.add_argument("--strict-isolation", dest="strict_isolation", action="store_true")
+    p_act.add_argument("--no-cd", dest="no_cd", action="store_true")
+    p_act.add_argument("--allow-nested", dest="allow_nested", action="store_true")
+    p_act.add_argument("--json", dest="json_output", action="store_true")
+
+    # 3. `run` (uvx-style ephemeral execution)
+    p_run = subparsers.add_parser("run", help="Run a one-shot ephemeral virtual environment in /tmp (zero persistence, zero disk change).")
+    p_run.add_argument("source", nargs="?", default=None, help="Optional .avenv archive or directory path.")
+    p_run.add_argument("--from", dest="from_source", default=None, help="Seed ephemeral run from .avenv, persisted venv, or directory.")
+    p_run.add_argument("--from-dir", dest="from_dir", default=None, help="Seed ephemeral run from project directory.")
+    p_run.add_argument("--vendor", "--to", dest="vendor", choices=["claude", "codex", "agy"], default=None)
+    p_run.add_argument("-p", "--workdir", "--cwd", dest="workdir", default=None)
+    p_run.add_argument("--scope", choices=["empty", "project", "user", "both"], default="empty")
+    p_run.add_argument("--include-user", dest="include_user", default=None)
+    p_run.add_argument("--parts", "--include", dest="parts", default=None)
+    p_run.add_argument("--headless", default=None, help="Execute single headless prompt inside the ephemeral venv.")
     p_run.add_argument("--strict-isolation", dest="strict_isolation", action="store_true")
+    p_run.add_argument("--on-unmapped", dest="on_unmapped", choices=["ask", "skip", "fail"], default=None)
+    p_run.add_argument("--install-missing", dest="install_missing", choices=["ask", "auto", "skip"], default=None)
+    p_run.add_argument("--clone-into", dest="clone_into", default=None)
+    p_run.add_argument("-y", "--yes", dest="yes", action="store_true")
     p_run.add_argument("--json", dest="json_output", action="store_true")
 
     # 3. `list`
@@ -848,10 +877,28 @@ def _handle_adopt(ns: argparse.Namespace, store: VenvStore) -> int:
     return int(ExitCode.SUCCESS)
 
 
-_RUN_VALUE_FLAGS = frozenset({"--headless", "-p", "--prefix", "--cwd", "--workdir"})
+_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--from",
+        "--from-dir",
+        "--vendor",
+        "--to",
+        "-p",
+        "--workdir",
+        "--cwd",
+        "--scope",
+        "--include-user",
+        "--parts",
+        "--include",
+        "--headless",
+        "--on-unmapped",
+        "--install-missing",
+        "--clone-into",
+    }
+)
 
 
-def _split_run_passthrough(args_list: list[str]) -> tuple[list[str], list[str]]:
+def _split_argv_at_double_dash(args_list: list[str]) -> tuple[list[str], list[str]]:
     """Split `run` args only on a standalone `--` delimiter, skipping option-value pairs."""
     kept: list[str] = [args_list[0]]
     idx = 1
@@ -873,92 +920,266 @@ def _split_run_passthrough(args_list: list[str]) -> tuple[list[str], list[str]]:
     return kept, []
 
 
+_split_run_passthrough = _split_argv_at_double_dash
+
+
+def _peek_avenv_source_vendor(avenv_path: Path) -> VendorId:
+    with tempfile.TemporaryDirectory(prefix="avenv-peek-") as tmp_s:
+        loaded = read_avenv_archive(avenv_path.expanduser(), ensure_dir_0700(Path(tmp_s) / "ext"))
+        return loaded.manifest.source_vendor
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint mapping all subcommands & errors onto standardized exit codes 0 | 1 | 2 | 3."""
     raw_args = list(sys.argv[1:] if argv is None else argv)
-
-    if not raw_args or (raw_args[0] not in _SUBCOMMANDS and raw_args[0] not in _PASSTHROUGH_TOP_FLAGS):
-        args_list = ["port", *raw_args]
-    else:
-        args_list = raw_args
-
-    extra_vendor_args: list[str] = []
-    if args_list and args_list[0] == "run":
-        args_list, extra_vendor_args = _split_run_passthrough(args_list)
-
-    wants_json = "--json" in args_list
-    parser = build_parser()
+    wants_json = False
 
     try:
+        if raw_args and raw_args[0] == "_shim-exec":
+            return shim_cli_entry(raw_args)
+
+        if not raw_args or (raw_args[0] not in _SUBCOMMANDS and raw_args[0] not in _PASSTHROUGH_TOP_FLAGS):
+            args_list = ["port", *raw_args]
+        else:
+            args_list = raw_args
+
+        extra_vendor_args: list[str] = []
+        if args_list and args_list[0] == "run":
+            args_list, extra_vendor_args = _split_argv_at_double_dash(args_list)
+
+        wants_json = "--json" in args_list
+        parser = build_parser()
+
         ns = parser.parse_args(args_list)
         sub = ns.subcommand or "port"
 
         if sub == "create":
+            if ns.from_source is not None and (ns.from_file is not None or ns.from_dir is not None):
+                raise AgenticVenvError(
+                    "ERR_CONFLICTING_SOURCE",
+                    "Cannot combine --from with --from-file or --from-dir.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            if ns.from_file is not None and ns.from_dir is not None:
+                raise AgenticVenvError(
+                    "ERR_CONFLICTING_SOURCE",
+                    "Cannot combine --from-file and --from-dir.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            if ns.from_source is not None and not ns.from_source.strip():
+                raise AgenticVenvError(
+                    "ERR_INVALID_ARGUMENTS",
+                    "--from source must not be empty.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            if ns.from_file is not None and not ns.from_file.strip():
+                raise AgenticVenvError(
+                    "ERR_INVALID_ARGUMENTS",
+                    "--from-file path must not be empty.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+
             store = VenvStore()
+            is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty() and not ns.json_output)
+            eff_unmapped: Literal["ask", "skip", "fail"] = (
+                ns.on_unmapped if ns.on_unmapped is not None else ("ask" if (is_tty and not ns.yes) else "skip")
+            )
+            eff_install: Literal["ask", "auto", "skip"] = (
+                ns.install_missing if ns.install_missing is not None else ("ask" if (is_tty and not ns.yes) else "skip")
+            )
             inc_user = parse_part_tokens(ns.include_user, default_mode="harness") if ns.include_user else None
             parts_set = parse_part_tokens(ns.parts, default_mode="both") if ns.parts else None
-            if ns.from_file:
+            prefix_path = Path(ns.prefix) if ns.prefix else None
+
+            if ns.from_file is not None:
+                avenv_p = Path(ns.from_file).expanduser()
+                eff_vendor: VendorId = (
+                    cast(VendorId, ns.vendor) if ns.vendor is not None else _peek_avenv_source_vendor(avenv_p)
+                )
                 venv_dir, meta = import_avenv(
                     store=store,
-                    avenv_path=Path(ns.from_file),
+                    avenv_path=avenv_p,
                     name=ns.name,
-                    to_vendor=ns.vendor,
+                    to_vendor=eff_vendor,
                     workdir=ns.workdir,
+                    clone_into=ns.clone_into,
                     new_worktree=ns.new_worktree,
-                    prefix=Path(ns.prefix) if ns.prefix else None,
+                    prefix=prefix_path,
                     include_parts=parts_set,
-                    on_unmapped="skip",
-                    install_missing="skip",
+                    on_unmapped=eff_unmapped,
+                    install_missing=eff_install,
                 )
+            elif ns.from_source is not None:
+                src = ns.from_source.strip()
+                src_path = Path(src).expanduser()
+                is_venv_source = (
+                    bool(_SAFE_VENV_NAME_RE.match(src))
+                    and (store.envs_dir / src / "venv.json").is_file()
+                    and not src_path.exists()
+                ) or (src_path.is_dir() and (src_path / "venv.json").is_file())
+
+                if is_venv_source:
+                    src_venv_dir, src_meta = store.load_venv(src)
+                    eff_vendor = cast(VendorId, ns.vendor) if ns.vendor is not None else src_meta.vendor
+                    if ns.workdir is None and ns.clone_into is None and prefix_path is None and parts_set is None:
+                        venv_dir, meta = switch_venv(
+                            store=store,
+                            source_ref=src,
+                            to_vendor=eff_vendor,
+                            target_name=ns.name,
+                            new_worktree=ns.new_worktree,
+                            on_unmapped=eff_unmapped,
+                        )
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="avenv-create-sw-") as tmp_sw:
+                            tmp_av = ensure_dir_0700(Path(tmp_sw)) / "switch.avenv"
+                            store.export_venv(src_venv_dir, tmp_av, mode="both", redact=True)
+                            venv_dir, meta = import_avenv(
+                                store=store,
+                                avenv_path=tmp_av,
+                                name=ns.name,
+                                to_vendor=eff_vendor,
+                                workdir=ns.workdir or src_meta.workdir_realpath,
+                                clone_into=ns.clone_into,
+                                new_worktree=ns.new_worktree,
+                                prefix=prefix_path,
+                                include_parts=parts_set,
+                                on_unmapped=eff_unmapped,
+                                install_missing=eff_install,
+                            )
+                elif src_path.is_file():
+                    eff_vendor = (
+                        cast(VendorId, ns.vendor) if ns.vendor is not None else _peek_avenv_source_vendor(src_path)
+                    )
+                    venv_dir, meta = import_avenv(
+                        store=store,
+                        avenv_path=src_path,
+                        name=ns.name,
+                        to_vendor=eff_vendor,
+                        workdir=ns.workdir,
+                        clone_into=ns.clone_into,
+                        new_worktree=ns.new_worktree,
+                        prefix=prefix_path,
+                        include_parts=parts_set,
+                        on_unmapped=eff_unmapped,
+                        install_missing=eff_install,
+                    )
+                elif src_path.is_dir():
+                    if ns.vendor is None:
+                        raise AgenticVenvError(
+                            "ERR_MISSING_VENDOR",
+                            "Creating a virtual environment from a directory requires --vendor (claude, codex, or agy).",
+                            ExitCode.PREFLIGHT_BLOCKED,
+                        )
+                    eff_scope: ScopeMode = (
+                        cast(ScopeMode, ns.scope) if ns.scope is not None else ("both" if inc_user else "project")
+                    )
+                    venv_dir, meta = store.create_venv(
+                        name=ns.name,
+                        vendor=cast(VendorId, ns.vendor),
+                        workdir=ns.workdir,
+                        prefix=prefix_path,
+                        new_worktree=ns.new_worktree,
+                        scope=eff_scope,
+                        from_vendor=ns.from_vendor,
+                        from_dir=str(src_path),
+                        include_user_parts=inc_user,
+                        parts=parts_set,
+                    )
+                else:
+                    raise AgenticVenvError(
+                        "ERR_SOURCE_NOT_FOUND",
+                        f"Source '{src}' not found (expected a persisted venv name, .avenv archive, or directory).",
+                        ExitCode.PREFLIGHT_BLOCKED,
+                    )
             else:
+                if ns.vendor is None:
+                    raise AgenticVenvError(
+                        "ERR_MISSING_VENDOR",
+                        "Creating a virtual environment requires --vendor (claude, codex, or agy).",
+                        ExitCode.PREFLIGHT_BLOCKED,
+                    )
+                eff_scope_c: ScopeMode | None = (
+                    cast(ScopeMode, ns.scope)
+                    if ns.scope is not None
+                    else (("both" if ns.from_dir else "user") if inc_user else None)
+                )
                 venv_dir, meta = store.create_venv(
                     name=ns.name,
-                    vendor=ns.vendor,
+                    vendor=cast(VendorId, ns.vendor),
                     workdir=ns.workdir,
-                    prefix=Path(ns.prefix) if ns.prefix else None,
+                    prefix=prefix_path,
                     new_worktree=ns.new_worktree,
-                    scope=ns.scope,
+                    scope=eff_scope_c,
                     from_vendor=ns.from_vendor,
                     from_dir=ns.from_dir,
                     include_user_parts=inc_user,
                     parts=parts_set,
                 )
+
             if ns.json_output:
                 sys.stdout.write(json.dumps({"exit_code": 0, "venv_dir": str(venv_dir), **meta.model_dump()}, indent=2) + "\n")
             else:
                 sys.stdout.write(f"Created agentic-venv '{meta.name}' ({meta.vendor}) at {venv_dir} -> {meta.workdir_realpath}\n")
             return int(ExitCode.SUCCESS)
 
+        if sub == "activate":
+            return activate_venv(
+                store=VenvStore(),
+                name=ns.name,
+                shell=ns.shell,
+                command=ns.command,
+                strict_isolation=bool(ns.strict_isolation),
+                no_cd=bool(ns.no_cd),
+                allow_nested=bool(ns.allow_nested),
+            )
+
         if sub == "run":
-            store = VenvStore()
-            ref = Path(ns.prefix) if ns.prefix else ns.name
-            if not ref:
-                raise AgenticVenvError("ERR_INVALID_ARGUMENTS", "Provide <name> or -p/--prefix <dir>.", ExitCode.PREFLIGHT_BLOCKED)
-            rc = store.run_venv(
-                ref,
+            provided_sources = [x for x in (ns.source, ns.from_source, ns.from_dir) if x is not None]
+            if len(provided_sources) > 1:
+                raise AgenticVenvError(
+                    "ERR_CONFLICTING_SOURCE",
+                    "Pass at most one of positional [source], --from, or --from-dir.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            if ns.from_dir is not None:
+                fd_trimmed = ns.from_dir.strip()
+                if not fd_trimmed:
+                    raise AgenticVenvError("ERR_SOURCE_NOT_FOUND", "--from-dir must not be empty.", ExitCode.PREFLIGHT_BLOCKED)
+                if not Path(fd_trimmed).expanduser().is_dir():
+                    raise AgenticVenvError(
+                        "ERR_SOURCE_NOT_FOUND",
+                        f"Directory '{fd_trimmed}' does not exist.",
+                        ExitCode.PREFLIGHT_BLOCKED,
+                    )
+            eff_from_ref = ns.from_source if ns.from_source is not None else ns.from_dir
+            is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty() and not ns.json_output)
+            eff_unmapped_r: Literal["ask", "skip", "fail"] = (
+                ns.on_unmapped if ns.on_unmapped is not None else ("ask" if (is_tty and not ns.yes) else "skip")
+            )
+            eff_install_r: Literal["ask", "auto", "skip"] = (
+                ns.install_missing if ns.install_missing is not None else ("ask" if (is_tty and not ns.yes) else "skip")
+            )
+            inc_user_r = parse_part_tokens(ns.include_user, default_mode="harness") if ns.include_user else None
+            parts_set_r = parse_part_tokens(ns.parts, default_mode="both") if ns.parts else None
+            rc = run_ephemeral(
+                source=ns.source,
+                from_ref=eff_from_ref,
+                vendor=cast(VendorId | None, ns.vendor),
+                workdir=ns.workdir,
+                scope=cast(ScopeMode, ns.scope),
+                include_user=inc_user_r,
+                include_parts=parts_set_r,
                 headless_prompt=ns.headless,
                 extra_args=extra_vendor_args,
                 strict_isolation=bool(ns.strict_isolation),
+                on_unmapped=eff_unmapped_r,
+                install_missing=eff_install_r,
+                clone_into=Path(ns.clone_into) if ns.clone_into else None,
+                store=VenvStore(),
             )
-            _, post_meta = store.load_venv(ref)
-            if post_meta.host_global_warnings and not ns.json_output:
-                sys.stderr.write(
-                    f"[WARN_HOST_GLOBALS_VISIBLE] {len(post_meta.host_global_warnings)} host-global item(s) visible on {post_meta.vendor}.\n"
-                )
             if ns.json_output:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "exit_code": rc,
-                            "name": post_meta.name,
-                            "vendor": post_meta.vendor,
-                            "pinned_session_id": post_meta.pinned_session_id,
-                            "synced_turn_count": post_meta.synced_turn_count,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
+                sys.stdout.write(json.dumps({"exit_code": rc, "ephemeral": True, "vendor": ns.vendor}, indent=2) + "\n")
             return rc
 
         if sub == "list":

@@ -25,6 +25,7 @@ from agentic_venv.venv_store import (
     _SAFE_VENV_NAME_RE,
     VenvStore,
     _isolated_vendor_env,
+    _temp_environ,
     detect_host_globals,
 )
 
@@ -138,14 +139,15 @@ def shim_exec_vendor(
         )
 
     strict_flag = os.environ.get("AGENTIC_VENV_STRICT_ISOLATION", "").strip() == "1"
-    return eff_store.run_venv(
-        real_venv,
-        extra_args=list(user_argv),
-        strict_isolation=strict_flag,
-        runner_fn=runner_fn,
-        resolved_executable=real_bin,
-        env_overrides={"PATH": cleaned_path},
-    )
+    with _temp_environ({"PATH": cleaned_path}):
+        return eff_store.run_venv(
+            real_venv,
+            extra_args=list(user_argv),
+            strict_isolation=strict_flag,
+            runner_fn=runner_fn,
+            resolved_executable=real_bin,
+            env_overrides={"PATH": cleaned_path},
+        )
 
 
 def _render_posix_activation_snippet(
