@@ -1,108 +1,156 @@
-# `harness_exporter` (`codex-harness` & `agy-harness`)
+# `agentic-venv` — Isolated Virtual Environments & Lossless Cross-Vendor Snapshots for Coding Agents
 
-Dynamic cross-agent harness builder, portable snapshot format, and lifecycle manager. Extract harnesses from **Claude Code** and/or **Antigravity (AGY / Gemini CLI)** — at user scope, project scope, or any selective mix — version them as single-file `*.harness.json` snapshots for benchmarking, and emit directly into **OpenAI Codex CLI `0.174.0`** (`bin/codex-harness`) or **Antigravity / Gemini CLI** (`bin/agy-harness`).
+`agentic-venv` brings **Conda / Python `.venv` semantics** to agentic coding harnesses across **Anthropic Claude Code (`claude`)**, **OpenAI Codex CLI (`codex`)**, and **Google Antigravity (`agy`)**. It unifies Turn-0 isolated environment management, static harness packaging (superseding [`gonandrap/harness_exporter`](https://github.com/gonandrap/harness_exporter)), and stateful cross-vendor session/worktree migration (replacing `port-session`) into a single CLI and deterministic `.avenv` archive format.
 
-## Cross-Target Portable Snapshots (`export` -> `diff` -> `import`)
+---
 
-Export once from any source vendor/project into a deterministic, self-contained single file (`*.harness.json`, canonical SHA-256 `digest` excluding volatile timestamps), version it in git for benchmark pinning, diff revisions, and import the **same** snapshot into **either** Codex or AGY:
+## Why `agentic-venv`?
 
-```bash
-# 1. Export once (default: --embed-skills ON so skill files are self-contained & diffable)
-./bin/codex-harness export --vendor both --from /path/to/repo --include-user \
-  --output benchmarks/baseline.harness.json
-# (Or run `./bin/agy-harness export ...` — identical .harness.json format!)
-# Pass --no-embed-skills to keep skill source paths as references only.
+1. **Zero User-Config Pollution by Default:** Creating or running an `agentic-venv` isolates vendor runtime state (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `agy --settings` + untracked workspace overlays) while preserving real OS `$HOME` so `git`, `ssh`, `gh`, `gcloud`, `uv`, and macOS Keychain keep working. `~/.claude`, `~/.codex`, and `~/.gemini/config` are never mutated unless you explicitly run `agentic-venv promote`.
+2. **Orthogonal Two-Plane `.avenv` Snapshots (`harness | content | both`):**
+   - **`harness` plane:** `rules`, `skills` (with embedded multi-file scripts/assets), `agents` (subagents), `plugins`, `hooks`, `mcp`, `permissions`, `project_memory` — exportable even on **sessionless repos** (`export harness`).
+   - **`content` plane:** `transcript` (canonical `SessionIR` turns & `1:1` tool pairs), `tasks`, `session_memory`, and `worktree` (`origin` URL, `git bundle` of unpushed commits, binary `staged.patch` + `unstaged.patch`, and `.env*`-scrubbed `untracked.tar`).
+3. **Cross-Machine Reproduction & Interactive Onboarding:** `agentic-venv import <bundle.avenv> --to <vendor> --clone-into <dir>` clones `origin` (or unpacks local `unpushed.bundle`), replays uncommitted edits with `git status --porcelain=v2` verification, checks required local binaries/env vars, and resolves unmappable vendor features (`--on-unmapped ask|skip|fail`).
+4. **Lossless Circular Multi-Hop & Return-to-Origin (`claude -> agy -> codex -> claude`):** Every venv and `.avenv` retains canonical unwrapped `ir/harness_ir.json` + cumulative `ir/content_ir.json`. Vendor-proprietary capabilities (e.g., a WebSocket `ws://` MCP or `Notification` hook marked `inactive` during an `agy`/`codex` stint) survive intact and re-materialize automatically when returning to `claude` or layering a delta via `agentic-venv apply`.
 
-# 2. Version in git & compare revisions across instructions, skills, agents, rules, hooks, MCP, TUI, and features
-./bin/codex-harness diff benchmarks/baseline.harness.json benchmarks/candidate.harness.json
-./bin/codex-harness diff benchmarks/baseline.harness.json benchmarks/candidate.harness.json --json
+---
 
-# 3. Import the SAME .harness.json into Codex OR AGY
-./bin/codex-harness import benchmarks/baseline.harness.json --name bench-v1 --attach /path/to/repo --trust
-./bin/agy-harness   import benchmarks/baseline.harness.json --name bench-v1 --attach /path/to/repo
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph EnvStore["~/.agentic-venv/envs/&lt;name&gt; (0700)"]
+        META["venv.json (lineage, pinned_session_id, inactive_items)"]
+        HIR["ir/harness_ir.json + embedded_files/"]
+        CIR["ir/content_ir.json (cumulative IRTurn[])"]
+        VHOME["vendor_home/{claude,codex,agy-settings.json}"]
+        STAGE["workspace_staging/overlay (dynamic mount)"]
+    end
+
+    subgraph Archive["Deterministic .avenv (USTAR tar.gz + SHA-256)"]
+        MAN["manifest.json (mode, parts, req_bins, req_envs)"]
+        AH["harness/{harness_ir.json, files/**}"]
+        AC["content/{content_ir.json, blobs/*, git/*}"]
+    end
+
+    subgraph Vendors["Isolated Target Runtimes (Real $HOME Intact)"]
+        CL["claude (CLAUDE_CONFIG_DIR + OAuth bridge)"]
+        CX["codex --no-daemon (CODEX_HOME + skills mask)"]
+        AG["agy --settings + .agents/ + capsule.md"]
+    end
+
+    EnvStore <-->|"export / import / switch / apply"| Archive
+    EnvStore -->|"run (mount -> sync -> unmount)"| Vendors
 ```
 
-## Direct Harness Creation (`create`)
+---
 
-Both `./bin/codex-harness create` (saved under `harnesses/`) and `./bin/agy-harness create` (saved under `agy-harnesses/`) support all 3 extraction flows:
+## Installation & Quickstart
 
-### 1. User-only harness (all 7 user-level parts)
+Requires **Python `>= 3.12`** and `git` (`pydantic>=2.0`, `tomlkit>=0.12`, `pyyaml>=6.0`).
+
 ```bash
-./bin/codex-harness create --vendor claude              # -> harnesses/claude-user
-./bin/codex-harness create --vendor agy                 # -> harnesses/agy-user
-./bin/codex-harness create --vendor both --name global  # -> harnesses/global
-./bin/agy-harness   create --vendor claude              # -> agy-harnesses/claude-user
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
-### 2. Project-only harness (zero user config mixed in)
+### 1. Conda-Style Isolated Venv Workflow
+
 ```bash
-./bin/codex-harness create --vendor claude --from /path/to/repo
-./bin/agy-harness   create --vendor claude --from /path/to/repo --output /tmp/my-agy-harness
+# Create a clean isolated venv (or seed from repo project rules + selective user skills/MCPs)
+agentic-venv create cl-feat --vendor claude --workdir . --from-dir . --scope both --include-user skills,mcp
+
+# Launch interactively (or run headless prompts / pass extra vendor flags after `--`)
+agentic-venv run cl-feat
+agentic-venv run cl-feat --headless "Run pytest and summarize failures"
+agentic-venv run cl-feat --strict-isolation -- --verbose
+
+# Inspect active venvs, host-global leak transparency, and CLI health
+agentic-venv list
+agentic-venv inspect cl-feat
+agentic-venv doctor --workdir .
 ```
 
-### 3. Project + full or selective user config
-Project rules, skills, agents, and MCP servers override user-level collisions; instructions concatenate `user -> project` with origin headers.
+### 2. Granular `harness | content | both` Export & Semantic Diff
+
 ```bash
-# Project + ALL user-level parts (bare --include-user or --include-user all)
-./bin/codex-harness create --vendor claude --from /path/to/repo --include-user
+# Sessionless static harness export (superseding harness_exporter; works with ZERO sessions!)
+agentic-venv export harness --from-vendor claude --from-dir . --scope both --include-user skills,mcp -o team-harness.avenv
 
-# Project + SELECTIVE user-level parts
-# Valid parts: instructions,skills,agents,permissions,hooks,mcp,statusline
-./bin/codex-harness create --vendor both --from /path/to/repo \
-  --include-user instructions,skills,statusline --name repo-plus-style
+# Full session + harness + dirty git worktree snapshot from a managed venv
+agentic-venv export session cl-feat -o checkpoint.avenv
 
-# Preview extraction & validation without writing files
-./bin/codex-harness create --vendor both --from /path/to/repo --include-user --dry-run
+# Content-only delta (transcript, tasks, session_memory, worktree)
+agentic-venv export content cl-feat -o delta.avenv
 
-# Create and attach in one shot
-./bin/codex-harness create --vendor claude --from /path/to/repo --include-user --attach /path/to/repo --trust
-./bin/agy-harness   create --vendor claude --from /path/to/repo --include-user --attach /path/to/repo
+# Semantic two-plane diff between any two `.avenv` archives or managed venvs
+agentic-venv diff team-harness.avenv checkpoint.avenv
 ```
 
-Override source home directories (`--claude-home`, `--gemini-home`, `--agents-home`) for isolated profiles (e.g. `~/.claude-contribution`):
+### 3. Mid-Flight Vendor Switch, Cross-Machine Clone, & Return-to-Origin `apply`
+
 ```bash
-./bin/codex-harness create --vendor claude --claude-home ~/.claude-contribution --name contrib
-./bin/codex-harness create --vendor agy --gemini-home ~/.gemini --agents-home ~/.agents --name agy-custom
+# Same-machine switch into a dedicated dirty-cloned worktree (copies local 0600 .env* secrets by default)
+agentic-venv switch cl-feat --to agy --name agy-stint --yes
+
+# Cross-machine reproduction: clones origin (or embedded bundle), replays dirty patches, onboards env
+agentic-venv import checkpoint.avenv --name cx-remote --to codex --clone-into ~/work/repo-cx --on-unmapped skip --yes
+
+# Layer work completed in another vendor back into your original venv (preserving original harness + .env* secrets!)
+agentic-venv apply delta.avenv --into cl-feat
+
+# Instantly revert an `apply` checkpoint (restores pre-apply git HEAD, dirty patches, .env*, and session state)
+agentic-venv rollback cl-feat --yes
 ```
 
-## Managing Harnesses
+### 4. Graduating Customizations (`promote` / `unpromote`)
 
-### Codex (`bin/codex-harness`)
-On a fresh clone, create or import a harness first (saved under gitignored `harnesses/`), then pass `--harness <saved-name|path>` (or omit `--harness` only if you maintain a local gitignored root bundle):
 ```bash
-./bin/codex-harness list                                        # built-in default + harnesses/*
-./bin/codex-harness inspect claude-user                         # manifest counts, digest, unmapped items
-./bin/codex-harness attach /path/to/repo --harness claude-user --trust
-./bin/codex-harness status /path/to/repo
-./bin/codex-harness detach /path/to/repo                        # removes managed .codex/ & info/exclude block
-./bin/codex-harness run --harness claude-user                   # isolated CODEX_HOME (custom MCP statusline)
-./bin/codex-harness promote --harness claude-user --dry-run     # preview graduation to ~/.codex/
-./bin/codex-harness promote --harness claude-user
+# Preview or promote venv/.avenv customizations into a repo (for git commit) or ~/.claude | ~/.codex | ~/.gemini/config
+agentic-venv promote team-harness.avenv --to codex --target-dir ./my-repo --dry-run
+agentic-venv promote cl-feat --to agy --scope user --parts rules,skills,mcp --yes
+
+# Cleanly revert any promotion via its recorded journal ID
+agentic-venv unpromote av-4f2a --yes
 ```
 
-### Antigravity / Gemini CLI (`bin/agy-harness`)
-Manages `.gemini/` bundles cleanly (attaches always-on `.gemini/rules/harness-*.md` without shadowing repo `AGENTS.md`/`GEMINI.md`/`CLAUDE.md`, keeps `git status` clean via `.git/info/exclude`, never touches `~/.gemini/.env` or protected AGY system files):
+---
+
+## Vendor Isolation & Security Guarantees
+
+| Vendor | Isolation Mechanism | Auth & Host-Global Handling |
+| :--- | :--- | :--- |
+| **Claude Code (`claude`)** | `CLAUDE_CONFIG_DIR=<venv>/vendor_home/claude`; `--bare` + explicit `--settings` / `--mcp-config` / `--append-system-prompt-file` when `--scope empty\|user`. | Seeds read-only `oauthAccount` + trust flags and symlinks `.credentials.json` without copying user `mcpServers`. |
+| **Codex CLI (`codex`)** | `CODEX_HOME=<venv>/vendor_home/codex`; interactive launches pass `--no-daemon` to prevent global `~/.codex` daemon bleed. | Symlinks `0600` `auth.json` (never exported into `.avenv`); masks unrequested `~/.agents/skills/*` via `[[skills.config]] enabled = false`. |
+| **Antigravity (`agy`)** | Ephemeral `0600` `--settings <venv>/vendor_home/agy-settings.json` + dynamically mounted `.agents/` & `.agentic_venv/capsule.md`. | Zero writes to `~/.gemini/config` (11 protected paths enforced); `doctor`/`inspect`/`run` surface `~/.gemini/*` globals and `--strict-isolation` fails closed (`Exit 2`). |
+
+- **Zero Secret Leakage in `.avenv` Archives:** Bridged credential files (`auth.json`, `.credentials.json`, `.claude.json`, `oauth_creds.json`) are hard-blocked from archives; `.env*` files are converted to `<SET_ME>` key templates while `${ENV_VAR}` symbolic references remain intact; archives validate USTAR path safety and deterministic SHA-256 digests before extraction.
+
+---
+
+## Unified CLI Reference & Exit Codes
+
+| Command | Summary |
+| :--- | :--- |
+| `create <name> --vendor <v>` | Create isolated venv (`--scope empty\|project\|user\|both`, `--include-user`, `--parts`, `--from-file`, `--new-worktree`, `-p`). |
+| `run <name\|-p dir>` | Mount overlay, bridge auth, launch/resume isolated vendor CLI (`--headless`, `--strict-isolation`, `-- <args>`), sync new turns/skills/memories, unmount. |
+| `export [session\|harness\|content]` | Package managed venv or direct `--from-dir`/`--from-vendor` into `.avenv` (`--scope`, `--include-user`, `--include`). |
+| `import <file.avenv> --name <n> --to <v>` | Unpack `.avenv`, clone/replay git worktree (`--clone-into`, `--new-worktree`), run binary/env/capability onboarding (`--on-unmapped`, `--install-missing`). |
+| `switch <src-venv> --to <v> --name <n>` | Sync live venv, export snapshot, and import into target vendor (`--new-worktree` default; `--no-copy-env-secrets`). |
+| `apply <delta.avenv> --into <venv>` | Journaled checkpoint advance onto existing venv (`--include` defaults to `content`; fails closed on divergence unless `--force`). |
+| `diff <a.avenv\|venvA> <b.avenv\|venvB>` | Semantic two-plane diff across rules, skills, agents, plugins, hooks, MCPs, permissions, memories, tasks, turns, and git patches. |
+| `promote` / `unpromote` | Graduate selected `--parts` to `--scope user` or `--target-dir <dir>` with fenced blocks and reversible promotion journals. |
+| `list` / `inspect` / `destroy` / `doctor` | Enumerate/inspect venvs & `.avenv` files, destroy venvs (`--keep-worktree`), and verify CLI/SQLite/host-global health. |
+| `adopt` / `port` / `history` / `rollback` | Best-effort `adopt` of unwrapped native sessions (with explicit degradation warning), plus full backward-compatible `port` / `history` / `rollback`. |
+
+**Exit Codes:** `0` Success · `1` Internal/OS error · `2` Preflight / validation / unmapped / strict-isolation block (zero destructive mutations) · `3` Atomic auto-rollback.
+
+---
+
+## Development & Hermetic Offline Test Suite
+
 ```bash
-./bin/agy-harness list                                          # agy-harnesses/*
-./bin/agy-harness inspect claude-user                           # manifest counts, digest, unmapped items
-./bin/agy-harness attach /path/to/repo --harness claude-user    # optional: --force
-./bin/agy-harness status /path/to/repo
-./bin/agy-harness detach /path/to/repo                          # removes managed .gemini/ & info/exclude block
-./bin/agy-harness promote --harness claude-user --dry-run       # preview graduation to ~/.gemini/
-./bin/agy-harness promote --harness claude-user
+.venv/bin/pytest -q
 ```
 
-## Architecture & Bundle Layout
-
-- `codex_harness/models.py` — Vendor-neutral IR (`ExtractRequest`, `HarnessSpec`, merge precedence).
-- `codex_harness/snapshot.py` — Portable single-file `.harness.json` export, deterministic SHA-256 digest, skill embedding/materialization, and regression diffing.
-- `codex_harness/extractors/{claude,agy}.py` — Stdlib-only Claude Code & AGY/Gemini CLI extractors (never read/emit plaintext secrets).
-- `codex_harness/emitter.py` + `codex_harness/cli.py` + `bin/codex-harness` — `--strict-config`-valid Codex `0.174.0` emitter and CLI.
-- `codex_harness/agy_emitter.py` + `codex_harness/agy_cli.py` + `bin/agy-harness` — AGY / Gemini CLI emitter (`rules/`, `skills/`, `agents/`, `policies/harness.toml`, `hooks/`, `settings.json`, `mcp_config.json`) and CLI.
-- Portable runtime helpers: `hooks/*.py` (builtin lifecycle hooks) and `statusline/server.py` (custom Codex MCP statusline).
-- Generated & machine-local bundles (`harnesses/`, `agy-harnesses/`, and any optional local root bundle `profiles/`, `user-promote/`, `rules/`, `hooks/hooks.json`, `agents/`, `skills/`) are gitignored by default.
-
-## Onboarding Notes
-
-- Authenticate Atlassian MCP once: `codex mcp login atlassian`
-- For Google Developer Knowledge MCP, export `DEVELOPERKNOWLEDGE_API_KEY` in your shell environment.
+See [`docs/superpowers/specs/2026-12-12-agentic-venv-design.md`](docs/superpowers/specs/2026-12-12-agentic-venv-design.md) for the complete architecture specification and [`docs/specs/`](docs/specs/) + [`docs/research/`](docs/research/) for vendor storage and translator internals.
