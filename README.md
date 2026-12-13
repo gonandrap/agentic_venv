@@ -1,6 +1,6 @@
 # `agentic-venv` — Isolated Virtual Environments & Lossless Cross-Vendor Snapshots for Coding Agents
 
-`agentic-venv` brings **Conda / Python `.venv` semantics** to agentic coding harnesses across **Anthropic Claude Code (`claude`)**, **OpenAI Codex CLI (`codex`)**, and **Google Antigravity (`agy`)**. It unifies Turn-0 isolated environment management, static harness packaging (superseding [`gonandrap/harness_exporter`](https://github.com/gonandrap/harness_exporter)), and stateful cross-vendor session/worktree migration (replacing `port-session`) into a single CLI and deterministic `.avenv` archive format.
+`agentic-venv` brings **Conda / Python `.venv` semantics** to agentic coding harnesses across **Anthropic Claude Code (`claude`)**, **OpenAI Codex CLI (`codex`)**, and **Google Antigravity (`agy`)**. It unifies Turn-0 isolated environment management, static harness packaging, and stateful cross-vendor session/worktree migration (replacing `port-session`) into a single CLI and deterministic `.avenv` archive format.
 
 ---
 
