@@ -21,7 +21,12 @@ from agentic_venv.models import (
 )
 from agentic_venv.onboard import import_avenv
 from agentic_venv.utils.paths import atomic_write_0600, canonical_path, ensure_dir_0700
-from agentic_venv.venv_store import VenvStore, _isolated_vendor_env, detect_host_globals
+from agentic_venv.venv_store import (
+    _SAFE_VENV_NAME_RE,
+    VenvStore,
+    _isolated_vendor_env,
+    detect_host_globals,
+)
 
 _VALID_VENDORS: tuple[VendorId, VendorId, VendorId] = ("claude", "codex", "agy")
 
@@ -271,27 +276,40 @@ def activate_venv(
             child_env["AGENTIC_VENV_STRICT_ISOLATION"] = "1"
 
         if shell_kind == "zsh":
+            orig_zdotdir_set = "1" if "ZDOTDIR" in child_env else "0"
             orig_zdotdir = child_env.get("ZDOTDIR", "")
+            child_env["AV_RC_ZDOTDIR"] = str(rc_dir)
+            child_env["AV_ORIG_ZDOTDIR_SET"] = orig_zdotdir_set
             child_env["AV_ORIG_ZDOTDIR"] = orig_zdotdir
             child_env["ZDOTDIR"] = str(rc_dir)
 
             zshenv_path = rc_dir / ".zshenv"
             zshrc_path = rc_dir / ".zshrc"
             zshenv_body = (
+                'if [ "${AV_ORIG_ZDOTDIR_SET:-0}" = "1" ]; then\n'
+                '  export ZDOTDIR="$AV_ORIG_ZDOTDIR"\n'
+                "else\n"
+                "  unset ZDOTDIR\n"
+                "fi\n"
+                "unset AV_ORIG_ZDOTDIR AV_ORIG_ZDOTDIR_SET\n"
                 'if [ "${AGENTIC_VENV_NO_USER_RC:-0}" != "1" ]; then\n'
-                '  _av_uzd="${AV_ORIG_ZDOTDIR:-$HOME}"\n'
+                '  _av_uzd="${ZDOTDIR:-$HOME}"\n'
                 '  if [ -f "${_av_uzd}/.zshenv" ]; then\n'
                 '    . "${_av_uzd}/.zshenv"\n'
                 "  fi\n"
                 "  unset _av_uzd\n"
                 "fi\n"
-                "if [[ ! -o interactive ]]; then\n"
-                '  if [ -n "${AV_ORIG_ZDOTDIR:-}" ]; then\n'
-                '    export ZDOTDIR="$AV_ORIG_ZDOTDIR"\n'
+                "if [[ -o interactive ]]; then\n"
+                '  if [ -n "${ZDOTDIR+x}" ]; then\n'
+                '    AV_POST_ZSHENV_ZDOTDIR_SET="1"\n'
+                '    AV_POST_ZSHENV_ZDOTDIR="$ZDOTDIR"\n'
                 "  else\n"
-                "    unset ZDOTDIR\n"
+                '    AV_POST_ZSHENV_ZDOTDIR_SET="0"\n'
+                '    AV_POST_ZSHENV_ZDOTDIR=""\n'
                 "  fi\n"
-                "  unset AV_ORIG_ZDOTDIR\n"
+                '  export ZDOTDIR="$AV_RC_ZDOTDIR"\n'
+                "else\n"
+                "  unset AV_RC_ZDOTDIR\n"
                 "fi\n"
                 + _render_posix_activation_snippet(
                     shim_dir=shim_dir,
@@ -301,12 +319,14 @@ def activate_venv(
                 )
             )
             zshrc_body = (
-                'if [ -n "${AV_ORIG_ZDOTDIR:-}" ]; then\n'
-                '  export ZDOTDIR="$AV_ORIG_ZDOTDIR"\n'
-                "else\n"
-                "  unset ZDOTDIR\n"
+                "if [[ -o interactive ]]; then\n"
+                '  if [ "${AV_POST_ZSHENV_ZDOTDIR_SET:-0}" = "1" ]; then\n'
+                '    export ZDOTDIR="$AV_POST_ZSHENV_ZDOTDIR"\n'
+                "  else\n"
+                "    unset ZDOTDIR\n"
+                "  fi\n"
                 "fi\n"
-                "unset AV_ORIG_ZDOTDIR\n"
+                "unset AV_RC_ZDOTDIR AV_ORIG_ZDOTDIR AV_ORIG_ZDOTDIR_SET AV_POST_ZSHENV_ZDOTDIR AV_POST_ZSHENV_ZDOTDIR_SET\n"
                 'if [ "${AGENTIC_VENV_NO_USER_RC:-0}" != "1" ]; then\n'
                 '  _av_uzd="${ZDOTDIR:-$HOME}"\n'
                 '  if [ -f "${_av_uzd}/.zshrc" ]; then\n'
@@ -332,15 +352,18 @@ def activate_venv(
                 argv = [shell_bin]
 
         elif shell_kind == "bash":
+            orig_bash_env_set = "1" if "BASH_ENV" in child_env else "0"
             orig_bash_env = child_env.get("BASH_ENV", "")
+            child_env["AV_ORIG_BASH_ENV_SET"] = orig_bash_env_set
+            child_env["AV_ORIG_BASH_ENV"] = orig_bash_env
             bashrc_path = rc_dir / "bashrc"
             bashrc_body = (
-                'if [ -n "${AV_ORIG_BASH_ENV:-}" ]; then\n'
+                'if [ "${AV_ORIG_BASH_ENV_SET:-0}" = "1" ]; then\n'
                 '  export BASH_ENV="$AV_ORIG_BASH_ENV"\n'
                 "else\n"
                 "  unset BASH_ENV\n"
                 "fi\n"
-                "unset AV_ORIG_BASH_ENV\n"
+                "unset AV_ORIG_BASH_ENV AV_ORIG_BASH_ENV_SET\n"
                 'if [ "${AGENTIC_VENV_NO_USER_RC:-0}" != "1" ] && [ -f "$HOME/.bashrc" ]; then\n'
                 '  . "$HOME/.bashrc"\n'
                 "fi\n"
@@ -356,18 +379,20 @@ def activate_venv(
             atomic_write_0600(bashrc_path, bashrc_body)
 
             if command is not None:
+                child_env.pop("BASH_ENV", None)
                 argv = [shell_bin, "-c", f". {shlex.quote(str(bashrc_path))}\n{command}"]
             else:
-                child_env["AV_ORIG_BASH_ENV"] = orig_bash_env
                 child_env["BASH_ENV"] = str(bashrc_path)
                 argv = [shell_bin, "--rcfile", str(bashrc_path)]
 
         else:
+            orig_env_set = "1" if "ENV" in child_env else "0"
             orig_env = child_env.get("ENV", "")
+            child_env["AV_ORIG_ENV_SET"] = orig_env_set
             child_env["AV_ORIG_ENV"] = orig_env
             shrc_path = rc_dir / "shrc"
             shrc_body = (
-                'if [ -n "${AV_ORIG_ENV:-}" ]; then\n'
+                'if [ "${AV_ORIG_ENV_SET:-0}" = "1" ]; then\n'
                 '  export ENV="$AV_ORIG_ENV"\n'
                 "else\n"
                 "  unset ENV\n"
@@ -375,7 +400,7 @@ def activate_venv(
                 'if [ "${AGENTIC_VENV_NO_USER_RC:-0}" != "1" ] && [ -n "${AV_ORIG_ENV:-}" ] && [ -f "$AV_ORIG_ENV" ]; then\n'
                 '  . "$AV_ORIG_ENV"\n'
                 "fi\n"
-                "unset AV_ORIG_ENV\n"
+                "unset AV_ORIG_ENV AV_ORIG_ENV_SET\n"
                 + _render_posix_activation_snippet(
                     shim_dir=shim_dir,
                     venv_name=meta.name,
@@ -386,14 +411,15 @@ def activate_venv(
                 )
             )
             atomic_write_0600(shrc_path, shrc_body)
-            child_env["ENV"] = str(shrc_path)
             cur_ps1 = child_env.get("PS1", "$ ")
             if not cur_ps1.startswith(f"({meta.name}) "):
                 child_env["PS1"] = f"({meta.name}) {cur_ps1}"
 
             if command is not None:
+                child_env.pop("ENV", None)
                 argv = [shell_bin, "-c", f". {shlex.quote(str(shrc_path))}\n{command}"]
             else:
+                child_env["ENV"] = str(shrc_path)
                 argv = [shell_bin]
 
         proc = subprocess.run(argv, cwd=launch_cwd, env=child_env, check=False)
@@ -435,13 +461,31 @@ def run_ephemeral(
             ExitCode.PREFLIGHT_BLOCKED,
         )
 
+    if source is not None and not source.strip():
+        raise AgenticVenvError(
+            "ERR_SOURCE_NOT_FOUND",
+            "Run source must not be empty.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    if from_ref is not None and not from_ref.strip():
+        raise AgenticVenvError(
+            "ERR_SOURCE_NOT_FOUND",
+            "--from source must not be empty.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+
     real_store = store if store is not None else VenvStore()
 
-    # Fail closed if bare persisted venv name is passed positionally (`agentic-venv run <venv_name>`)
+    # Fail closed if bare persisted venv name or venv directory is passed positionally (`agentic-venv run <venv>`)
     if source is not None:
         src_trimmed = source.strip()
         src_path = Path(src_trimmed).expanduser()
-        if not src_path.exists() and (real_store.envs_dir / src_trimmed).is_dir():
+        is_positional_venv = (src_path.is_dir() and (src_path / "venv.json").is_file()) or (
+            not src_path.exists()
+            and bool(_SAFE_VENV_NAME_RE.match(src_trimmed))
+            and (real_store.envs_dir / src_trimmed / "venv.json").is_file()
+        )
+        if is_positional_venv:
             raise AgenticVenvError(
                 "ERR_PERSISTED_VENV_IN_RUN",
                 f"'{src_trimmed}' is a persisted venv. Run 'agentic-venv activate {src_trimmed}' to enter it, "
@@ -468,9 +512,11 @@ def run_ephemeral(
         is_persisted_venv_ref = False
         if from_ref is not None and eff_ref:
             ref_p = Path(eff_ref).expanduser()
-            if (not ref_p.exists() and (real_store.envs_dir / eff_ref / "venv.json").is_file()) or (
-                ref_p / "venv.json"
-            ).is_file():
+            if (ref_p.is_dir() and (ref_p / "venv.json").is_file()) or (
+                not ref_p.exists()
+                and bool(_SAFE_VENV_NAME_RE.match(eff_ref))
+                and (real_store.envs_dir / eff_ref / "venv.json").is_file()
+            ):
                 is_persisted_venv_ref = True
 
         if is_persisted_venv_ref and eff_ref is not None:

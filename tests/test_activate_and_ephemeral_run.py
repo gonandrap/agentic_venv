@@ -270,6 +270,123 @@ def test_activate_survives_user_rc_overwriting_path(
     assert post_rc_dirs - pre_rc_dirs == set()
 
 
+def test_activate_preserves_preset_zdotdir_xdg_zshenv_and_bash_env(
+    hermetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = hermetic_env["home"]
+    monkeypatch.delenv("AGENTIC_VENV_NO_USER_RC", raising=False)
+
+    repo = _init_git_repo(tmp_path / "xdg_repo")
+    store = VenvStore(home=tmp_path / "xdg_store")
+    venv_dir, _ = store.create_venv("xdg-codex", vendor="codex", workdir=str(repo))
+
+    # 1. Pre-set ZDOTDIR in `-c` (`command`) mode: sources $ZDOTDIR/.zshenv + $ZDOTDIR/.zshrc and keeps $ZDOTDIR!
+    custom_zdot = tmp_path / "custom_zdot"
+    custom_zdot.mkdir(parents=True)
+    (custom_zdot / ".zshenv").write_text('export CUSTOM_ZSHENV_RAN=1\nexport PATH="/usr/sbin:/sbin"\n', encoding="utf-8")
+    (custom_zdot / ".zshrc").write_text('export CUSTOM_ZSHRC_RAN=1\nexport PATH="/usr/bin:/bin"\n', encoding="utf-8")
+    monkeypatch.setenv("ZDOTDIR", str(custom_zdot))
+
+    zdot_out = tmp_path / "preset_zdot_out.txt"
+    rc_zdot = activate_venv(
+        store,
+        "xdg-codex",
+        shell="zsh",
+        command=(
+            f'printf "%s\\n%s\\n%s\\n%s\\n%s\\n" '
+            f'"${{ZDOTDIR:-UNSET}}" "${{CUSTOM_ZSHENV_RAN:-0}}" "${{CUSTOM_ZSHRC_RAN:-0}}" '
+            f'"$(which codex)" "${{AV_ORIG_ZDOTDIR:-CLEAN}}${{AV_RC_ZDOTDIR:-}}" '
+            f'> "{zdot_out}" && deactivate'
+        ),
+    )
+    assert rc_zdot == 0
+    zd_lines = zdot_out.read_text(encoding="utf-8").splitlines()
+    assert canonical_path(zd_lines[0]) == canonical_path(custom_zdot)
+    assert zd_lines[1] == "1"
+    assert zd_lines[2] == "1"
+    assert canonical_path(zd_lines[3]) == canonical_path(venv_dir / "bin" / "codex")
+    assert zd_lines[4] == "CLEAN"
+
+    # 2. XDG `.zshenv` exporting ZDOTDIR="$HOME/.config/zsh" (both `-c` mode and interactive `zsh -i`)
+    monkeypatch.delenv("ZDOTDIR", raising=False)
+    xdg_zsh = home / ".config" / "zsh"
+    xdg_zsh.mkdir(parents=True)
+    (home / ".zshenv").write_text(f'export ZDOTDIR="{xdg_zsh}"\n', encoding="utf-8")
+    (xdg_zsh / ".zshrc").write_text('export XDG_ZSHRC_RAN=1\nexport PATH="/usr/bin:/bin"\n', encoding="utf-8")
+
+    xdg_out = tmp_path / "xdg_c_out.txt"
+    rc_xdg = activate_venv(
+        store,
+        "xdg-codex",
+        shell="zsh",
+        command=(
+            f'printf "%s\\n%s\\n%s\\n" '
+            f'"${{ZDOTDIR:-UNSET}}" "${{XDG_ZSHRC_RAN:-0}}" "$(which codex)" '
+            f'> "{xdg_out}" && deactivate'
+        ),
+    )
+    assert rc_xdg == 0
+    xdg_lines = xdg_out.read_text(encoding="utf-8").splitlines()
+    assert canonical_path(xdg_lines[0]) == canonical_path(xdg_zsh)
+    assert xdg_lines[1] == "1"
+    assert canonical_path(xdg_lines[2]) == canonical_path(venv_dir / "bin" / "codex")
+
+    # Also verify interactive `zsh -i` with XDG `.zshenv` (detached session + `-s` so zsh reads piped stdin, not /dev/tty)
+    xdg_int_out = tmp_path / "xdg_interactive_out.txt"
+    helper_zsh_i = (
+        "import shutil, subprocess, sys; from pathlib import Path; "
+        "from agentic_venv.venv_store import VenvStore; "
+        "from agentic_venv.shell_activate import activate_venv; "
+        "orig_run = subprocess.run; "
+        "subprocess.run = lambda argv, **kw: orig_run([argv[0], '-i', '-s', '+Z', *argv[1:]], **kw); "
+        f"store = VenvStore(home=Path({str(tmp_path / 'xdg_store')!r})); "
+        "sys.exit(activate_venv(store, 'xdg-codex', shell='zsh', command=None))"
+    )
+    int_proc = subprocess.run(
+        [sys.executable, "-c", helper_zsh_i],
+        input=(
+            f'printf "%s\\n%s\\n%s\\n" "${{ZDOTDIR:-UNSET}}" "${{XDG_ZSHRC_RAN:-0}}" "$(which codex)" '
+            f'> "{xdg_int_out}"\ndeactivate\nexit 88\n'
+        ),
+        text=True,
+        capture_output=True,
+        start_new_session=True,
+        check=False,
+    )
+    assert int_proc.returncode == 0
+    xi_lines = xdg_int_out.read_text(encoding="utf-8").splitlines()
+    assert canonical_path(xi_lines[0]) == canonical_path(xdg_zsh)
+    assert xi_lines[1] == "1"
+    assert canonical_path(xi_lines[2]) == canonical_path(venv_dir / "bin" / "codex")
+
+    # 3. Pre-set BASH_ENV in `-c` (`command`) mode: NOT auto-sourced pre-rc, AND restored inside command!
+    bash_env_cnt = tmp_path / "bash_env_autosourced.txt"
+    caller_bash_env = tmp_path / "caller_bashenv.sh"
+    caller_bash_env.write_text(f'echo ran >> "{bash_env_cnt}"\nexport PATH="/sbin"\n', encoding="utf-8")
+    (home / ".bashrc").write_text('export HOME_BASHRC_RAN=1\nexport PATH="/usr/bin:/bin"\n', encoding="utf-8")
+    monkeypatch.setenv("BASH_ENV", str(caller_bash_env))
+
+    benv_out = tmp_path / "preset_bashenv_out.txt"
+    rc_benv = activate_venv(
+        store,
+        "xdg-codex",
+        shell="bash",
+        command=(
+            f'printf "%s\\n%s\\n%s\\n%s\\n" '
+            f'"${{BASH_ENV:-UNSET}}" "${{HOME_BASHRC_RAN:-0}}" "$(which codex)" '
+            f'"${{AV_ORIG_BASH_ENV:-CLEAN}}${{AV_ORIG_BASH_ENV_SET:-}}" '
+            f'> "{benv_out}" && deactivate'
+        ),
+    )
+    assert rc_benv == 0
+    assert not bash_env_cnt.exists(), "Caller BASH_ENV should not be auto-sourced pre-rc in -c mode"
+    be_lines = benv_out.read_text(encoding="utf-8").splitlines()
+    assert canonical_path(be_lines[0]) == canonical_path(caller_bash_env)
+    assert be_lines[1] == "1"
+    assert canonical_path(be_lines[2]) == canonical_path(venv_dir / "bin" / "codex")
+    assert be_lines[3] == "CLEAN"
+
+
 def test_shim_exec_prevents_infinite_recursion_and_syncs_turns(
     hermetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -567,12 +684,31 @@ def test_run_ephemeral_rejects_positional_persisted_venv_but_allows_from_clone(
     pre_repo_digest = _tree_digest(repo)
     pre_ephemeral_dirs = _list_ephemeral_temp_dirs()
 
-    # 1. Bare persisted venv passed positionally MUST fail closed with ExitCode.PREFLIGHT_BLOCKED (2)
+    # 1. Bare persisted venv passed positionally (or as venv dir path) MUST fail closed with ERR_PERSISTED_VENV_IN_RUN
     with pytest.raises(AgenticVenvError) as pos_exc:
         run_ephemeral(source="my-env", store=store, runner_fn=lambda *_a, **_kw: 0)
+    assert pos_exc.value.code == "ERR_PERSISTED_VENV_IN_RUN"
     assert pos_exc.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
     assert "activate my-env" in pos_exc.value.message
     assert "--from my-env" in pos_exc.value.message
+
+    with pytest.raises(AgenticVenvError) as dir_venv_exc:
+        run_ephemeral(source=str(venv_dir), store=store, runner_fn=lambda *_a, **_kw: 0)
+    assert dir_venv_exc.value.code == "ERR_PERSISTED_VENV_IN_RUN"
+    assert dir_venv_exc.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+
+    # Empty/whitespace source or from_ref and path-traversal "../envs" MUST raise ERR_SOURCE_NOT_FOUND (Exit 2)
+    for bad_src in ("", "   ", "../envs"):
+        with pytest.raises(AgenticVenvError) as empty_exc:
+            run_ephemeral(source=bad_src, vendor="codex", store=store, runner_fn=lambda *_a, **_kw: 0)
+        assert empty_exc.value.code == "ERR_SOURCE_NOT_FOUND"
+        assert empty_exc.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+
+    for bad_from in ("", "   ", "../envs"):
+        with pytest.raises(AgenticVenvError) as bad_from_exc:
+            run_ephemeral(from_ref=bad_from, vendor="codex", store=store, runner_fn=lambda *_a, **_kw: 0)
+        assert bad_from_exc.value.code == "ERR_SOURCE_NOT_FOUND"
+        assert bad_from_exc.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
 
     # 2. Explicit `from_ref="my-env"` runs a throwaway ephemeral copy WITHOUT mutating `my-env` or adding to `list_venvs`!
     def _mutating_ephemeral_codex_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
