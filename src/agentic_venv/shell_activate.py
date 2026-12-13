@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from agentic_venv.archive import read_avenv_archive
 from agentic_venv.models import (
@@ -20,6 +20,7 @@ from agentic_venv.models import (
     VendorId,
 )
 from agentic_venv.onboard import import_avenv
+from agentic_venv.selectors import ALL_PARTS
 from agentic_venv.utils.paths import atomic_write_0600, canonical_path, ensure_dir_0700
 from agentic_venv.venv_store import (
     _SAFE_VENV_NAME_RE,
@@ -30,6 +31,15 @@ from agentic_venv.venv_store import (
 )
 
 _VALID_VENDORS: tuple[VendorId, VendorId, VendorId] = ("claude", "codex", "agy")
+
+
+def _is_bare_persisted_venv_name(ref: str, envs_dir: Path) -> bool:
+    """Return True when `ref` is a bare persisted venv name in `envs_dir` (not `./<name>` or `*.avenv`)."""
+    return (
+        not ref.endswith(".avenv")
+        and bool(_SAFE_VENV_NAME_RE.match(ref))
+        and (envs_dir / ref / "venv.json").is_file()
+    )
 
 
 def prepare_activation_shims(
@@ -115,7 +125,7 @@ def shim_exec_vendor(
     vendor: VendorId,
     user_argv: list[str],
     store: VenvStore | None = None,
-    runner_fn: Callable[[list[str], dict[str, str], str], int] | None = None,
+    runner_fn: Callable[..., int] | None = None,
 ) -> int:
     """Execute real host `vendor` CLI inside `venv_dir` without recursive shim re-entry."""
     if vendor not in _VALID_VENDORS:
@@ -437,7 +447,7 @@ def run_ephemeral(
     from_ref: str | None = None,
     vendor: VendorId | None = None,
     workdir: str | Path | None = None,
-    scope: ScopeMode = "empty",
+    scope: ScopeMode | None = None,
     include_user: set[str] | None = None,
     include_parts: set[str] | None = None,
     headless_prompt: str | None = None,
@@ -447,7 +457,8 @@ def run_ephemeral(
     install_missing: Literal["ask", "auto", "skip"] = "skip",
     clone_into: Path | None = None,
     store: VenvStore | None = None,
-    runner_fn: Callable[[list[str], dict[str, str], str], int] | None = None,
+    runner_fn: Callable[..., int] | None = None,
+    out_info: dict[str, Any] | None = None,
 ) -> int:
     """Execute a one-shot ephemeral venv in `/tmp` with zero persisted venvs and zero workdir changes."""
     if source is not None and from_ref is not None:
@@ -482,16 +493,15 @@ def run_ephemeral(
     if source is not None:
         src_trimmed = source.strip()
         src_path = Path(src_trimmed).expanduser()
-        is_positional_venv = (src_path.is_dir() and (src_path / "venv.json").is_file()) or (
-            not src_path.exists()
-            and bool(_SAFE_VENV_NAME_RE.match(src_trimmed))
-            and (real_store.envs_dir / src_trimmed / "venv.json").is_file()
+        is_positional_venv = _is_bare_persisted_venv_name(src_trimmed, real_store.envs_dir) or (
+            src_path.is_dir() and (src_path / "venv.json").is_file()
         )
         if is_positional_venv:
             raise AgenticVenvError(
                 "ERR_PERSISTED_VENV_IN_RUN",
                 f"'{src_trimmed}' is a persisted venv. Run 'agentic-venv activate {src_trimmed}' to enter it, "
-                f"or 'agentic-venv run --from {src_trimmed}' to run an ephemeral throwaway copy.",
+                f"'agentic-venv run --from {src_trimmed}' to run an ephemeral throwaway copy, "
+                f"or './{src_trimmed}' if you meant the local directory.",
                 ExitCode.PREFLIGHT_BLOCKED,
             )
         if not src_path.exists():
@@ -514,10 +524,8 @@ def run_ephemeral(
         is_persisted_venv_ref = False
         if from_ref is not None and eff_ref:
             ref_p = Path(eff_ref).expanduser()
-            if (ref_p.is_dir() and (ref_p / "venv.json").is_file()) or (
-                not ref_p.exists()
-                and bool(_SAFE_VENV_NAME_RE.match(eff_ref))
-                and (real_store.envs_dir / eff_ref / "venv.json").is_file()
+            if _is_bare_persisted_venv_name(eff_ref, real_store.envs_dir) or (
+                ref_p.is_dir() and (ref_p / "venv.json").is_file()
             ):
                 is_persisted_venv_ref = True
 
@@ -525,7 +533,16 @@ def run_ephemeral(
             src_venv_dir, src_meta = real_store.load_venv(eff_ref)
             target_vendor: VendorId = vendor if vendor is not None else src_meta.vendor
             seed_avenv = temp_root / "seed.avenv"
-            real_store.export_venv(src_venv_dir, seed_avenv, mode="both", redact=False)
+            exp_parts: set[str] | None = (
+                set(ALL_PARTS - {"worktree"}) if (clone_into is None and include_parts is None) else include_parts
+            )
+            real_store.export_venv(
+                src_venv_dir,
+                seed_avenv,
+                mode="both",
+                include_parts=exp_parts,
+                redact=False,
+            )
             import_avenv(
                 store=temp_store,
                 avenv_path=seed_avenv,
@@ -577,23 +594,27 @@ def run_ephemeral(
                     "Ephemeral 'run' without a .avenv or venv source requires --vendor (claude, codex, or agy).",
                     ExitCode.PREFLIGHT_BLOCKED,
                 )
+            target_vendor = vendor
 
-            if dir_src is not None and scope == "empty":
-                scope_eff: ScopeMode = "both" if include_user else "project"
-            elif dir_src is None and scope == "empty" and include_user:
-                scope_eff = "user"
+            if scope is not None:
+                scope_eff: ScopeMode = scope
+            elif dir_src is not None:
+                scope_eff = "both" if include_user else "project"
             else:
-                scope_eff = scope
+                scope_eff = "user" if include_user else "empty"
 
             temp_store.create_venv(
                 name="ephemeral",
-                vendor=vendor,
+                vendor=target_vendor,
                 workdir=eff_wd_str or clone_str,
                 from_dir=dir_src,
                 scope=scope_eff,
                 include_user_parts=include_user,
                 parts=include_parts,
             )
+
+        if out_info is not None:
+            out_info["vendor"] = target_vendor
 
         return temp_store.run_venv(
             "ephemeral",

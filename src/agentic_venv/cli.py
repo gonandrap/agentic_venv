@@ -48,7 +48,12 @@ from agentic_venv.selectors import (
     filter_environment_bundle,
     parse_part_tokens,
 )
-from agentic_venv.shell_activate import activate_venv, run_ephemeral, shim_cli_entry
+from agentic_venv.shell_activate import (
+    _is_bare_persisted_venv_name,
+    activate_venv,
+    run_ephemeral,
+    shim_cli_entry,
+)
 from agentic_venv.utils.paths import canonical_path, ensure_dir_0700, resolve_git_roots
 from agentic_venv.venv_store import (
     _SAFE_VENV_NAME_RE,
@@ -145,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--from-dir", dest="from_dir", default=None, help="Seed ephemeral run from project directory.")
     p_run.add_argument("--vendor", "--to", dest="vendor", choices=["claude", "codex", "agy"], default=None)
     p_run.add_argument("-p", "--workdir", "--cwd", dest="workdir", default=None)
-    p_run.add_argument("--scope", choices=["empty", "project", "user", "both"], default="empty")
+    p_run.add_argument("--scope", choices=["empty", "project", "user", "both"], default=None)
     p_run.add_argument("--include-user", dest="include_user", default=None)
     p_run.add_argument("--parts", "--include", dest="parts", default=None)
     p_run.add_argument("--headless", default=None, help="Execute single headless prompt inside the ephemeral venv.")
@@ -1012,11 +1017,9 @@ def main(argv: list[str] | None = None) -> int:
             elif ns.from_source is not None:
                 src = ns.from_source.strip()
                 src_path = Path(src).expanduser()
-                is_venv_source = (
-                    bool(_SAFE_VENV_NAME_RE.match(src))
-                    and (store.envs_dir / src / "venv.json").is_file()
-                    and not src_path.exists()
-                ) or (src_path.is_dir() and (src_path / "venv.json").is_file())
+                is_venv_source = _is_bare_persisted_venv_name(src, store.envs_dir) or (
+                    src_path.is_dir() and (src_path / "venv.json").is_file()
+                )
 
                 if is_venv_source:
                     src_venv_dir, src_meta = store.load_venv(src)
@@ -1160,7 +1163,11 @@ def main(argv: list[str] | None = None) -> int:
                         f"Directory '{fd_trimmed}' does not exist.",
                         ExitCode.PREFLIGHT_BLOCKED,
                     )
-            eff_from_ref = ns.from_source if ns.from_source is not None else ns.from_dir
+            eff_from_ref = (
+                ns.from_source
+                if ns.from_source is not None
+                else (canonical_path(ns.from_dir.strip()) if ns.from_dir is not None else None)
+            )
             is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty() and not ns.json_output)
             eff_unmapped_r: Literal["ask", "skip", "fail"] = (
                 ns.on_unmapped if ns.on_unmapped is not None else ("ask" if (is_tty and not ns.yes) else "skip")
@@ -1170,12 +1177,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             inc_user_r = parse_part_tokens(ns.include_user, default_mode="harness") if ns.include_user else None
             parts_set_r = parse_part_tokens(ns.parts, default_mode="both") if ns.parts else None
+            run_info: dict[str, Any] = {}
             rc = run_ephemeral(
                 source=ns.source,
                 from_ref=eff_from_ref,
                 vendor=cast(VendorId | None, ns.vendor),
                 workdir=ns.workdir,
-                scope=cast(ScopeMode, ns.scope),
+                scope=cast(ScopeMode | None, ns.scope),
                 include_user=inc_user_r,
                 include_parts=parts_set_r,
                 headless_prompt=ns.headless,
@@ -1185,9 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
                 install_missing=eff_install_r,
                 clone_into=Path(ns.clone_into) if ns.clone_into else None,
                 store=VenvStore(),
+                out_info=run_info,
             )
             if ns.json_output:
-                sys.stdout.write(json.dumps({"exit_code": rc, "ephemeral": True, "vendor": ns.vendor}, indent=2) + "\n")
+                resolved_v = run_info.get("vendor", ns.vendor)
+                sys.stdout.write(json.dumps({"exit_code": rc, "ephemeral": True, "vendor": resolved_v}, indent=2) + "\n")
             return rc
 
         if sub == "list":

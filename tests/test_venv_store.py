@@ -1530,3 +1530,97 @@ def test_run_venv_respects_resolved_executable_and_env_overrides(
         assert os.environ.get("PATH") == orig_env_path
         assert "AV_SHIM_CLEAN" not in os.environ
 
+
+def test_zero_disk_rewrites_agy_paginated_skill_and_codex_glob_rules(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify Agy >25 KB paginated skills point to overlay/.agents and Codex glob rules point to vendor_home/.port_session."""
+    import re
+
+    del hermetic_env
+    repo = _init_git_repo(tmp_path / "zero_disk_rewrite_repo")
+    pre_repo_digest = _tree_digest(repo)
+    store = VenvStore(home=tmp_path / "rewrite_store")
+    sha = "b" * 64
+
+    # (a) >25 KB SkillItem compiled into an `agy` venv
+    sec1 = "# Part One\n\n" + ("Step detail alpha. " * 950) + "\n\n"
+    sec2 = "## Extended Workflow Section\n\n" + ("Step detail omega. " * 600) + "\n"
+    big_body = sec1 + sec2
+    assert len(big_body.encode("utf-8")) > 25_000
+
+    agy_bundle = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000051",
+        src_roots=_make_roots(repo),
+        skills=[
+            SkillItem(
+                name="big-paginated-skill",
+                scope="workspace",
+                source_dir="",
+                description="Large paginated skill",
+                body_markdown=big_body,
+                sha256=sha,
+            )
+        ],
+    )
+    agy_dir, _ = store.create_venv("agy-paginated", vendor="agy", workdir=str(repo), seed_harness=agy_bundle)
+    assert _tree_digest(repo) == pre_repo_digest
+    assert not (repo / ".agents").exists()
+
+    overlay_root = agy_dir / "workspace_staging" / "overlay"
+    sk_md_path = overlay_root / ".agents" / "skills" / "big-paginated-skill" / "SKILL.md"
+    ext_ref_path = overlay_root / ".agents" / "skills" / "big-paginated-skill" / "references" / "extended-instructions.md"
+    assert sk_md_path.is_file()
+    assert ext_ref_path.is_file()
+
+    sk_md_text = sk_md_path.read_text(encoding="utf-8")
+    assert str(ext_ref_path) in sk_md_text
+    assert f"{repo}/.agents" not in sk_md_text
+    assert "_build_wt" not in sk_md_text
+
+    # (b) Glob-scoped RuleItem (plus session artifact memory) compiled into a `codex` venv
+    codex_bundle = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000052",
+        src_roots=_make_roots(repo),
+        rules=[
+            RuleItem(
+                logical_name=".claude/rules/api-routes.md",
+                source_abs_path=str(repo / ".claude" / "rules" / "api-routes.md"),
+                body_markdown="Validate request schemas on every API route.\n",
+                sha256=sha,
+                globs=["src/**/*.py"],
+                trigger="glob",
+                source_scope="modular",
+            )
+        ],
+        memories=[
+            MemoryItem(
+                logical_name="walkthrough.md",
+                content="Session walkthrough notes.\n",
+                sha256=sha,
+                kind="walkthrough",
+                scope="session",
+            )
+        ],
+    )
+    codex_dir, _ = store.create_venv("codex-glob", vendor="codex", workdir=str(repo), seed_harness=codex_bundle)
+    assert _tree_digest(repo) == pre_repo_digest
+    assert not (repo / ".port_session").exists()
+
+    codex_home = codex_dir / "vendor_home" / "codex"
+    ps_token_re = re.compile(r"[^\s`\"'()]*\.port_session/av-[0-9a-f]+/[^\s`\"')]+")
+    found_ps_refs: list[str] = []
+    for fp in codex_home.rglob("*"):
+        if fp.is_file() and not fp.is_symlink() and fp.suffix in (".toml", ".md", ".json"):
+            txt = fp.read_text(encoding="utf-8")
+            found_ps_refs.extend(ps_token_re.findall(txt))
+
+    assert len(found_ps_refs) >= 2, f"Expected rewritten .port_session refs in {codex_home}, got {found_ps_refs}"
+    expected_prefix = f"{codex_home}/.port_session/"
+    for ref in found_ps_refs:
+        assert ref.startswith(expected_prefix), f"Unrewritten or doubled .port_session path: {ref}"
+        assert Path(ref).is_file(), f"Referenced .port_session target missing on disk: {ref}"
+
+

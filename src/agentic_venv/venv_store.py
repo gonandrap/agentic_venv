@@ -609,6 +609,26 @@ def _rewrite_tree_text(root: Path, old_sub: str, new_sub: str) -> None:
                     os.chmod(fp, mode)
 
 
+def _rewrite_tree_regex(root: Path, pattern: re.Pattern[str], replacement: str) -> None:
+    if not root.is_dir():
+        return
+    for cur_r, _, fnames in os.walk(root, followlinks=False):
+        for fn in fnames:
+            fp = Path(cur_r) / fn
+            if os.path.islink(fp) or not fp.is_file():
+                continue
+            if fp.suffix in (".md", ".json", ".toml", ".py", ".sh", ".rules", ".txt"):
+                try:
+                    txt = fp.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                new_txt, count = pattern.subn(lambda _m: replacement, txt)
+                if count > 0 and new_txt != txt:
+                    mode = stat.S_IMODE(fp.stat().st_mode)
+                    atomic_write_0600(fp, new_txt)
+                    os.chmod(fp, mode)
+
+
 def _move_tree_contents(src_dir: Path, dst_dir: Path) -> None:
     if not src_dir.is_dir():
         return
@@ -1205,12 +1225,21 @@ def _compile_venv_runtime(
                         atomic_write_0600(prof_p, tomlkit.dumps(prof_doc))
 
         if vendor == "codex":
+            target_ps_dir = f"{venv_dir / 'vendor_home' / 'codex'}/.port_session/{ids.port_id}"
+            _rewrite_tree_text(
+                build_wt,
+                f"{build_wt}/.port_session",
+                f"{venv_dir / 'vendor_home' / 'codex'}/.port_session",
+            )
             _rewrite_tree_text(
                 venv_dir / "vendor_home",
                 f"{build_wt}/.port_session",
                 f"{venv_dir / 'vendor_home' / 'codex'}/.port_session",
             )
         else:
+            target_ps_dir = f"{overlay_root}/.port_session/{ids.port_id}"
+            _rewrite_tree_text(build_wt, f"{build_wt}/.agents", f"{overlay_root}/.agents")
+            _rewrite_tree_text(venv_dir / "vendor_home", f"{build_wt}/.agents", f"{overlay_root}/.agents")
             _rewrite_tree_text(build_wt, f"{build_wt}/.port_session", f"{overlay_root}/.port_session")
             _rewrite_tree_text(
                 venv_dir / "vendor_home",
@@ -1219,7 +1248,13 @@ def _compile_venv_runtime(
             )
         _rewrite_tree_text(build_wt, str(build_wt), workdir_realpath)
         _rewrite_tree_text(venv_dir / "vendor_home", str(build_wt), workdir_realpath)
-        env_res.cli_flags = [tok.replace(str(build_wt), workdir_realpath) for tok in env_res.cli_flags]
+        ps_rel_re = re.compile(rf"(?<![/\w.-])\.port_session/{re.escape(ids.port_id)}\b")
+        _rewrite_tree_regex(build_wt, ps_rel_re, target_ps_dir)
+        _rewrite_tree_regex(venv_dir / "vendor_home", ps_rel_re, target_ps_dir)
+        env_res.cli_flags = [
+            ps_rel_re.sub(lambda _m: target_ps_dir, tok.replace(str(build_wt), workdir_realpath))
+            for tok in env_res.cli_flags
+        ]
         _move_tree_contents(build_wt, overlay_root)
         if vendor == "claude" and any(p.is_file() for p in overlay_root.rglob("*")):
             env_res.cli_flags = _ensure_flag_pair(env_res.cli_flags, "--add-dir", str(overlay_root))
@@ -1337,9 +1372,11 @@ class VenvStore:
             if not raw:
                 raise AgenticVenvError("ERR_VENV_NOT_FOUND", "Empty venv reference.", ExitCode.PREFLIGHT_BLOCKED)
             p_cand = Path(raw).expanduser()
-            if "/" in raw or os.sep in raw or raw.startswith(".") or (p_cand / "venv.json").is_file():
+            if "/" in raw or os.sep in raw or raw.startswith("."):
                 candidates.append(p_cand)
             candidates.append(self.envs_dir / raw)
+            if p_cand not in candidates and (p_cand / "venv.json").is_file():
+                candidates.append(p_cand)
 
         for cand in candidates:
             vjson = cand / "venv.json"

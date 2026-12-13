@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from conftest import git_run
+from agentic_venv.cli import main
 from agentic_venv.models import (
     AgenticVenvError,
     EnvironmentBundle,
@@ -27,6 +28,7 @@ from agentic_venv.models import (
     RuleItem,
     SessionIR,
 )
+from agentic_venv.selectors import ALL_PARTS
 from agentic_venv.shell_activate import (
     activate_venv,
     clean_shim_from_path,
@@ -755,3 +757,164 @@ def test_run_ephemeral_rejects_positional_persisted_venv_but_allows_from_clone(
     assert [t.user_text for t in persisted_c_ir.turns] == ["Persisted turn 0"]
     assert _tree_digest(repo) == pre_repo_digest
     assert _list_ephemeral_temp_dirs() - pre_ephemeral_dirs == set()
+
+
+def test_bare_persisted_venv_precedence_over_same_named_cwd_dir_and_run_minors(
+    hermetic_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify bare persisted venv `api` wins over `./api` in CWD while `./api` selects local dir, plus Minors #1-#4."""
+    mock_bin = hermetic_env["mock_bin"]
+    for v_name, v_ver in (("claude", "2.1.346 (Claude Code)"), ("codex", "codex-cli 0.174.0")):
+        v_bin = mock_bin / v_name
+        v_bin.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"if '--version' in sys.argv or '-v' in sys.argv or '-V' in sys.argv:\n"
+            f"    print({v_ver!r})\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        v_bin.chmod(stat.S_IRWXU)
+
+    repo = _init_git_repo(tmp_path / "precedence_repo")
+    local_api_dir = repo / "api"
+    local_api_dir.mkdir(parents=True, exist_ok=True)
+    (local_api_dir / "CLAUDE.md").write_text("# Local ./api Directory Rule\n", encoding="utf-8")
+    git_run(repo, "add", ".")
+    git_run(repo, "commit", "-m", "add local api subdir")
+    monkeypatch.chdir(repo)
+
+    store_home = tmp_path / "precedence_store"
+    monkeypatch.setenv("AGENTIC_VENV_HOME", str(store_home))
+    store = VenvStore(home=store_home)
+    seed_c = SessionIR(
+        source_vendor="codex",
+        source_cli_version="0.174.0",
+        session_id="01950000-0000-7000-8000-000000000088",
+        source_cwd_realpath=str(repo),
+        turns=[
+            IRTurn(
+                turn_index=0,
+                timestamp="2026-12-13T12:00:00Z",
+                user_kind="human",
+                user_text="Persisted api venv turn 0",
+                steps=[IRAssistantStep(text="Persisted api venv reply 0")],
+            )
+        ],
+    )
+    api_venv_dir, _ = store.create_venv("api", vendor="codex", workdir=str(repo), seed_content=seed_c)
+    snap_avenv = tmp_path / "api_snap.avenv"
+    store.export_venv(api_venv_dir, snap_avenv, mode="both", redact=False)
+
+    # 1. `run api --vendor claude` MUST fail closed with Exit 2 (`ERR_PERSISTED_VENV_IN_RUN`) even though `./api` exists!
+    with pytest.raises(AgenticVenvError) as pos_exc:
+        run_ephemeral(source="api", vendor="claude", store=store, runner_fn=lambda *_a, **_kw: 0)
+    assert pos_exc.value.code == "ERR_PERSISTED_VENV_IN_RUN"
+    assert pos_exc.value.exit_code == ExitCode.PREFLIGHT_BLOCKED
+    assert "agentic-venv activate api" in pos_exc.value.message
+    assert "agentic-venv run --from api" in pos_exc.value.message
+    assert "./api" in pos_exc.value.message
+
+    rc_cli_pos = main(["run", "api", "--vendor", "claude", "--json"])
+    assert rc_cli_pos == int(ExitCode.PREFLIGHT_BLOCKED)
+    err_doc = json.loads(capsys.readouterr().out)
+    assert err_doc["error_code"] == "ERR_PERSISTED_VENV_IN_RUN"
+
+    # 2. `run ./api --vendor claude` succeeds seeding from local directory `./api` (default scope='project')
+    seen_local: dict[str, Any] = {}
+
+    def _local_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        seen_local["argv"] = list(argv)
+        if "--add-dir" in argv:
+            ov = Path(argv[argv.index("--add-dir") + 1])
+            seen_local["overlay_md"] = "\n".join(p.read_text(encoding="utf-8") for p in ov.rglob("*.md") if p.is_file())
+        else:
+            seen_local["overlay_md"] = ""
+        return 0
+
+    assert run_ephemeral(source="./api", vendor="claude", store=store, runner_fn=_local_runner) == 0
+    assert "# Local ./api Directory Rule" in seen_local["overlay_md"]
+
+    # Minor #1: Explicit `--scope empty` with `./api` is honored (does NOT override to `'project'`)!
+    seen_empty_scope: dict[str, Any] = {}
+
+    def _empty_scope_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        if "--add-dir" in argv:
+            ov = Path(argv[argv.index("--add-dir") + 1])
+            seen_empty_scope["overlay_md"] = "\n".join(
+                p.read_text(encoding="utf-8") for p in ov.rglob("*.md") if p.is_file()
+            )
+        else:
+            seen_empty_scope["overlay_md"] = ""
+        return 0
+
+    assert (
+        run_ephemeral(source="./api", vendor="claude", scope="empty", store=store, runner_fn=_empty_scope_runner) == 0
+    )
+    assert "# Local ./api Directory Rule" not in seen_empty_scope["overlay_md"]
+    assert main(["run", "./api", "--vendor", "claude", "--scope", "empty", "--headless", "ping", "--json"]) == 0
+    _ = capsys.readouterr()
+
+    # 3. `run --from api` seeds from persisted venv `api` (carrying its turns), skips `worktree` export (Minor #4),
+    #    and CLI `--json` outputs resolved `vendor` (Minor #3)!
+    exported_parts_log: list[set[str] | None] = []
+    orig_export = store.export_venv
+
+    def _spy_export(
+        name_or_prefix: str | Path,
+        out_path: Path,
+        mode: Any = "both",
+        include_parts: set[str] | None = None,
+        redact: bool = True,
+    ) -> Any:
+        exported_parts_log.append(set(include_parts) if include_parts is not None else None)
+        return orig_export(name_or_prefix, out_path, mode=mode, include_parts=include_parts, redact=redact)
+
+    monkeypatch.setattr(store, "export_venv", _spy_export)
+    seen_from_venv: dict[str, Any] = {}
+
+    def _from_venv_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        cx_home = Path(env["CODEX_HOME"])
+        rollouts = list((cx_home / "sessions").rglob("*.jsonl"))
+        seen_from_venv["rollout_text"] = rollouts[0].read_text(encoding="utf-8") if rollouts else ""
+        return 0
+
+    out_info_probe: dict[str, Any] = {}
+    assert (
+        run_ephemeral(
+            from_ref="api",
+            store=store,
+            runner_fn=_from_venv_runner,
+            out_info=out_info_probe,
+        )
+        == 0
+    )
+    assert "Persisted api venv turn 0" in seen_from_venv["rollout_text"]
+    assert out_info_probe["vendor"] == "codex"
+    assert exported_parts_log == [set(ALL_PARTS - {"worktree"})]
+
+    # CLI `--json` resolved vendor check for `--from api` and `<snap.avenv>` without `--vendor`
+    assert main(["run", "--from", "api", "--headless", "ping", "--json"]) == 0
+    cli_from_json = json.loads(capsys.readouterr().out)
+    assert cli_from_json["vendor"] == "codex"
+
+    assert main(["run", str(snap_avenv), "--headless", "ping", "--json"]) == 0
+    cli_snap_json = json.loads(capsys.readouterr().out)
+    assert cli_snap_json["vendor"] == "codex"
+
+    # 4. `create api2 --from api --vendor codex --yes` seeds from persisted venv `api` (carrying its turns),
+    #    while `create api-local --from ./api --vendor claude --yes` seeds from `./api`!
+    assert main(["create", "api2", "--from", "api", "--vendor", "codex", "--yes", "--json"]) == 0
+    api2_meta = json.loads(capsys.readouterr().out)
+    assert api2_meta["synced_turn_count"] == 1
+    api2_c = SessionIR.model_validate_json((Path(api2_meta["venv_dir"]) / "ir" / "content_ir.json").read_text())
+    assert [t.user_text for t in api2_c.turns] == ["Persisted api venv turn 0"]
+
+    assert main(["create", "api-local", "--from", "./api", "--vendor", "claude", "--yes", "--json"]) == 0
+    local_meta = json.loads(capsys.readouterr().out)
+    assert local_meta["synced_turn_count"] == 0
+    local_h = EnvironmentBundle.model_validate_json((Path(local_meta["venv_dir"]) / "ir" / "harness_ir.json").read_text())
+    assert [r.logical_name for r in local_h.rules] == ["api/CLAUDE.md"]
+    assert "# Local ./api Directory Rule" in local_h.rules[0].body_markdown
