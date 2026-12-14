@@ -365,50 +365,56 @@ def test_shared_workdir_dynamic_overlay_preserves_tracked_files_and_runs_sequent
     assert _tree_digest(shared_repo) == pre_repo_snap
     assert exclude_file.read_text(encoding="utf-8") == pre_exclude
 
-    # Run venv-alpha (agy) and inspect mounted state inside runner_fn
+    # Explicit mount_overlay / unmount_overlay helper methods still preserve tracked files and clean exclude
+    mounted_rels = store.mount_overlay(alpha_dir)
+    assert ".agents/skills/alpha-only-skill/SKILL.md" in mounted_rels
+    assert ".agents/skills/existing-skill/SKILL.md" not in mounted_rels
+    assert (shared_repo / ".agents" / "skills" / "existing-skill" / "SKILL.md").read_text() == tracked_skill_md
+    assert "# BEGIN agentic-venv venv-alpha" in exclude_file.read_text(encoding="utf-8")
+    store.unmount_overlay(alpha_dir)
+    assert store.load_venv("venv-alpha")[1].overlay_mounted is False
+    assert exclude_file.read_text(encoding="utf-8") == pre_exclude
+    assert _tree_digest(shared_repo) == pre_repo_snap
+
+    # Run venv-alpha (agy): zero-disk runtime (no mount_overlay on shared_repo!)
     seen_alpha: dict[str, Any] = {}
 
     def _alpha_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
         seen_alpha["argv"] = argv
         seen_alpha["cwd"] = cwd
-        seen_alpha["skill_exists"] = (shared_repo / ".agents" / "skills" / "alpha-only-skill" / "SKILL.md").is_file()
-        seen_alpha["tracked_skill"] = (shared_repo / ".agents" / "skills" / "existing-skill" / "SKILL.md").read_text()
-        seen_alpha["tracked_claude"] = (shared_repo / "CLAUDE.md").read_text()
-        seen_alpha["tracked_agents"] = (shared_repo / "AGENTS.md").read_text()
+        seen_alpha["repo_snap"] = _tree_digest(shared_repo)
         seen_alpha["exclude"] = exclude_file.read_text(encoding="utf-8")
         seen_alpha["meta_mid"] = store.load_venv("venv-alpha")[1]
         return 0
 
     rc_a = store.run_venv("venv-alpha", runner_fn=_alpha_runner)
     assert rc_a == 0
-    assert seen_alpha["skill_exists"] is True
-    assert seen_alpha["tracked_skill"] == tracked_skill_md
-    assert seen_alpha["tracked_claude"] == tracked_claude_md
-    assert seen_alpha["tracked_agents"] == tracked_agents_md
-    assert "# BEGIN agentic-venv venv-alpha" in seen_alpha["exclude"]
-    assert "# END agentic-venv venv-alpha" in seen_alpha["exclude"]
-    assert seen_alpha["meta_mid"].overlay_mounted is True
-    assert ".agents/skills/existing-skill/SKILL.md" not in seen_alpha["meta_mid"].overlay_created_relpaths
+    assert "--add-dir" in seen_alpha["argv"]
+    assert str(alpha_dir / "workspace_staging" / "overlay") in seen_alpha["argv"]
+    assert seen_alpha["repo_snap"] == pre_repo_snap
+    assert seen_alpha["exclude"] == pre_exclude
+    assert seen_alpha["meta_mid"].overlay_mounted is False
 
-    # Post-run: overlay cleanly unmounted, tracked & user files byte-for-byte identical!
+    # Post-run: tracked & user files byte-for-byte identical!
     assert store.load_venv("venv-alpha")[1].overlay_mounted is False
     assert exclude_file.read_text(encoding="utf-8") == pre_exclude
     assert _tree_digest(shared_repo) == pre_repo_snap
 
-    # Sequential run of venv-beta (claude) on the same shared_repo, even when runner_fn raises/fails
+    # Sequential run of venv-beta (claude) on the same shared_repo, even when runner_fn returns non-zero
     seen_beta: dict[str, Any] = {}
 
     def _beta_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
-        seen_beta["beta_skill"] = (shared_repo / ".claude" / "skills" / "beta-only-skill" / "SKILL.md").is_file()
-        seen_beta["alpha_skill"] = (shared_repo / ".agents" / "skills" / "alpha-only-skill").exists()
-        seen_beta["tracked_claude"] = (shared_repo / "CLAUDE.md").read_text()
+        seen_beta["argv"] = argv
+        seen_beta["repo_snap"] = _tree_digest(shared_repo)
+        seen_beta["exclude"] = exclude_file.read_text(encoding="utf-8")
         return 7
 
     rc_b = store.run_venv("venv-beta", runner_fn=_beta_runner)
     assert rc_b == 7
-    assert seen_beta["beta_skill"] is True
-    assert seen_beta["alpha_skill"] is False
-    assert seen_beta["tracked_claude"] == tracked_claude_md
+    assert "--plugin-dir" in seen_beta["argv"]
+    assert str(beta_dir / "vendor_home" / "claude-plugin") in seen_beta["argv"]
+    assert seen_beta["repo_snap"] == pre_repo_snap
+    assert seen_beta["exclude"] == pre_exclude
     assert exclude_file.read_text(encoding="utf-8") == pre_exclude
     assert _tree_digest(shared_repo) == pre_repo_snap
     assert (alpha_dir / "venv.json").is_file() and (beta_dir / "venv.json").is_file()
@@ -913,7 +919,7 @@ def test_codex_hook_overlay_cleanliness_runner_exception_unmount_keep_worktree_a
     assert (cx_dir / "vendor_home" / "codex" / "hooks.json").is_file()
     assert not (cx_dir / "workspace_staging" / "overlay" / ".port_session").exists()
 
-    # 2. Exception inside runner_fn still unmounts overlay and cleans .git/info/exclude
+    # 2. Exception inside runner_fn leaves workdir 100% untouched before, during, and after crash
     ag_bundle = EnvironmentBundle(
         source_vendor="claude",
         source_session_id="00000000-0000-4000-8000-000000000088",
@@ -922,10 +928,12 @@ def test_codex_hook_overlay_cleanliness_runner_exception_unmount_keep_worktree_a
             SkillItem(name="temp-mounted", scope="workspace", source_dir="", description="d", body_markdown="b", sha256="e" * 64)
         ],
     )
-    store.create_venv("crash-agy", vendor="agy", workdir=str(repo), seed_harness=ag_bundle)
+    crash_ag_dir, _ = store.create_venv("crash-agy", vendor="agy", workdir=str(repo), seed_harness=ag_bundle)
 
     def _crashing_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
-        assert (repo / ".agents" / "skills" / "temp-mounted" / "SKILL.md").is_file()
+        assert not (repo / ".agents").exists()
+        assert "--add-dir" in argv
+        assert (crash_ag_dir / "workspace_staging" / "overlay" / ".agents" / "skills" / "temp-mounted" / "SKILL.md").is_file()
         raise RuntimeError("simulated CLI crash")
 
     with pytest.raises(RuntimeError, match="simulated CLI crash"):
@@ -1116,10 +1124,12 @@ def test_final_review_scope_project_no_user_perm_bleed_and_live_cli_flags(
     assert "--trust" in res_argv
     assert res_argv[-4:] == ["resume", cx_res_meta.pinned_session_id, "Run resumed check", "--json"]
 
-    # 3. Agy headless `-p`: cli_flags before `-p`, and capsule restoration when pinned_session_id is None!
-    store.create_venv(
+    # 3. Agy headless `-p`: cli_flags before `-p`, and zero-disk overlay capsule restoration when pinned_session_id is None!
+    ag_cap_dir, _ = store.create_venv(
         "agy-cap-headless", vendor="agy", workdir=str(repo), seed_harness=perm_h, seed_content=_seed_two_turns(repo)
     )
+    cap_in_ov = ag_cap_dir / "workspace_staging" / "overlay" / ".agentic_venv" / "capsule.md"
+    assert cap_in_ov.is_file()
     ag_argv: list[str] = []
     assert (
         store.run_venv(
@@ -1130,10 +1140,13 @@ def test_final_review_scope_project_no_user_perm_bleed_and_live_cli_flags(
         )
         == 0
     )
+    assert not (repo / ".agentic_venv").exists()
     assert ag_argv[0] == "agy"
+    assert "--add-dir" in ag_argv
+    assert ag_argv[ag_argv.index("--add-dir") + 1] == str(ag_cap_dir / "workspace_staging" / "overlay")
     assert ag_argv.index("--settings") < ag_argv.index("-p")
     p_val = ag_argv[ag_argv.index("-p") + 1]
-    assert p_val == "Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\nContinue task"
+    assert p_val == f"Read {cap_in_ov} to restore prior session context, then answer:\n\nContinue task"
     assert ag_argv[-1] == "--extra-agy"
 
 
@@ -1191,3 +1204,423 @@ def test_macos_keychain_oauth_bridge_relocates_turn0_and_resumes_jsonl_path(
 
     # Turn 1 resumes directly from vendor_home JSONL file path!
     assert store.run_venv("kc-claude", headless_prompt="Turn1") == 0
+
+
+def test_run_venv_zero_disk_mutation_during_execution_all_three_vendors(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Prove 0% disk change in <workdir> before, DURING, and after run_venv across claude, codex, and agy."""
+    gemini_dir = hermetic_env["gemini_dir"]
+    repo = _init_git_repo(tmp_path / "zero_disk_repo")
+    exclude_file = repo / ".git" / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    exclude_file.write_text("# Sentinel exclude\n*.orig\n", encoding="utf-8")
+    pre_exclude = exclude_file.read_text(encoding="utf-8")
+    pre_digest = _tree_digest(repo)
+
+    sha = "9" * 64
+    sk_src = tmp_path / "seed_skills" / "zero-skill"
+    sk_src.mkdir(parents=True)
+    (sk_src / "SKILL.md").write_text(
+        "---\nname: zero-skill\ndescription: Zero disk skill\n---\nFollow zero-disk workflow.\n",
+        encoding="utf-8",
+    )
+    (sk_src / "helper.py").write_text("print('helper')\n", encoding="utf-8")
+
+    seed_harness = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000999",
+        src_roots=_make_roots(repo),
+        rules=[
+            RuleItem(
+                logical_name="CLAUDE.md",
+                source_abs_path=str(repo / "CLAUDE.md"),
+                body_markdown="# Zero Disk Rule\nNever touch repo config files.\n",
+                sha256=sha,
+                source_scope="workspace_root",
+            )
+        ],
+        skills=[
+            SkillItem(
+                name="zero-skill",
+                scope="workspace",
+                source_dir=str(sk_src),
+                description="Zero disk skill",
+                body_markdown="Follow zero-disk workflow.\n",
+                sha256=sha,
+            )
+        ],
+        subagents=[
+            SubagentItem(
+                name="zero-auditor",
+                scope="workspace",
+                description="Audits zero-disk invariants",
+                body_markdown="Verify clean git porcelain.\n",
+                sha256=sha,
+            )
+        ],
+        mcp_servers=[
+            MCPServerItem(
+                name="zero_mcp",
+                scope="workspace",
+                transport="stdio",
+                command="npx",
+                args=["-y", "zero-mcp"],
+                sha256=sha,
+            )
+        ],
+        hooks=[
+            HookItem(
+                event="PreToolUse",
+                handler_type="command",
+                matcher="Bash",
+                command="echo hook-guard",
+                sha256="8" * 64,
+            )
+        ],
+        permissions=PermissionProfile(
+            tier=2,
+            rules=[PermissionRule(decision="allow", kind="command", target_expr="pytest *")],
+        ),
+    )
+
+    store = VenvStore(home=tmp_path / "zero_store")
+
+    def _assert_workdir_pristine() -> None:
+        porcelain = git_run(repo, "status", "--porcelain=v2", "--ignored")
+        assert porcelain == ""
+        assert exclude_file.read_text(encoding="utf-8") == pre_exclude
+        assert _tree_digest(repo) == pre_digest
+        for forbidden in (".agents", ".claude", ".codex", ".agentic_venv", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"):
+            assert not (repo / forbidden).exists()
+
+    # --- 1. Claude zero-disk compilation & execution ---
+    cl_dir, cl_meta = store.create_venv(
+        "zd-claude",
+        vendor="claude",
+        workdir=str(repo),
+        seed_harness=seed_harness,
+        seed_content=_seed_two_turns(repo),
+    )
+    _assert_workdir_pristine()
+    assert cl_meta.overlay_mounted is False
+
+    cl_home = cl_dir / "vendor_home" / "claude"
+    cl_plugin = cl_dir / "vendor_home" / "claude-plugin"
+    cl_overlay = cl_dir / "workspace_staging" / "overlay"
+    assert (cl_home / "skills" / "zero-skill" / "SKILL.md").is_file()
+    assert (cl_home / "skills" / "zero-skill" / "helper.py").is_file()
+    assert (cl_home / "agents" / "zero-auditor.md").is_file()
+    assert json.loads((cl_plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")) == {
+        "name": "av",
+        "version": "0.2.0",
+        "description": "agentic-venv session bundle",
+    }
+    assert (cl_plugin / "skills" / "zero-skill" / "SKILL.md").is_file()
+    assert (cl_plugin / "skills" / "zero-skill" / "helper.py").is_file()
+    assert (cl_plugin / "agents" / "zero-auditor.md").is_file()
+
+    seen_cl_argv: list[str] = []
+
+    def _cl_zd_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        _assert_workdir_pristine()
+        assert cwd == str(repo)
+        assert env["CLAUDE_CONFIG_DIR"] == str(cl_home)
+        seen_cl_argv.extend(argv)
+        return 0
+
+    # Invoke via shim-style extra_args=['-p', 'hi'] (headless_prompt=None) to verify zero -p duplication & safe --add-dir ordering
+    assert store.run_venv("zd-claude", extra_args=["-p", "hi from shim"], runner_fn=_cl_zd_runner) == 0
+    _assert_workdir_pristine()
+    assert "--plugin-dir" in seen_cl_argv
+    assert seen_cl_argv[seen_cl_argv.index("--plugin-dir") + 1] == str(cl_plugin)
+    assert "--add-dir" in seen_cl_argv
+    assert seen_cl_argv[seen_cl_argv.index("--add-dir") + 1] == str(cl_overlay)
+    assert seen_cl_argv.count("-p") == 1
+    assert seen_cl_argv[seen_cl_argv.index("-p") + 1] == "hi from shim"
+    assert seen_cl_argv.index("--add-dir") < seen_cl_argv.index("-p")
+
+    # --- 2. Codex zero-disk compilation & execution ---
+    cx_dir, cx_meta = store.create_venv(
+        "zd-codex",
+        vendor="codex",
+        workdir=str(repo),
+        seed_harness=seed_harness,
+        seed_content=_seed_two_turns(repo),
+    )
+    _assert_workdir_pristine()
+    assert cx_meta.overlay_mounted is False
+
+    cx_home = cx_dir / "vendor_home" / "codex"
+    cx_overlay = cx_dir / "workspace_staging" / "overlay"
+    assert (cx_home / "AGENTS.md").is_file()
+    assert "Zero Disk Rule" in (cx_home / "AGENTS.md").read_text(encoding="utf-8")
+    assert (cx_home / "skills" / "zero-skill" / "SKILL.md").is_file()
+    assert (cx_home / "skills" / "zero-skill" / "helper.py").is_file()
+    assert (cx_home / "skills" / "agent-zero-auditor" / "SKILL.md").is_file()
+    assert any((cx_home / "rules").glob("*.rules"))
+    assert (cx_home / "hooks.json").is_file()
+    assert not any(p.is_file() for p in cx_overlay.rglob("*"))
+
+    seen_cx_argv: list[str] = []
+
+    def _cx_zd_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        _assert_workdir_pristine()
+        assert cwd == str(repo)
+        assert env["CODEX_HOME"] == str(cx_home)
+        seen_cx_argv.extend(argv)
+        return 0
+
+    assert store.run_venv("zd-codex", headless_prompt="verify codex", runner_fn=_cx_zd_runner) == 0
+    _assert_workdir_pristine()
+    cx_h_synced, _ = store.sync_from_live_venv(cx_dir)
+    # Pre-compiled skills and converted subagent skill in CODEX_HOME/skills MUST NOT duplicate as new skills!
+    assert [s.name for s in cx_h_synced.skills] == ["zero-skill"]
+
+    # --- 3. Agy zero-disk compilation, capsule bootstrap, resynthesize, & overlay skill sync ---
+    ag_dir, ag_meta = store.create_venv(
+        "zd-agy",
+        vendor="agy",
+        workdir=str(repo),
+        seed_harness=seed_harness,
+        seed_content=_seed_two_turns(repo),
+    )
+    _assert_workdir_pristine()
+    assert ag_meta.overlay_mounted is False
+
+    ag_overlay = ag_dir / "workspace_staging" / "overlay"
+    cap_in_ov = ag_overlay / ".agentic_venv" / "capsule.md"
+    assert cap_in_ov.is_file()
+    assert (ag_overlay / ".agents" / "skills" / "zero-skill" / "SKILL.md").is_file()
+    assert (ag_overlay / ".agents" / "agents" / "zero-auditor.md").is_file()
+
+    # Resynthesize session keeps capsule inside overlay without touching repo!
+    store.resynthesize_session(ag_dir, _seed_two_turns(repo))
+    _assert_workdir_pristine()
+    assert cap_in_ov.is_file()
+
+    # Check shim-style extra_args=['-p', 'agy shim prompt'] prepends capsule path cleanly before session is pinned
+    shim_ag_argv: list[str] = []
+
+    def _ag_shim_probe(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        _assert_workdir_pristine()
+        shim_ag_argv.extend(argv)
+        return 0
+
+    assert store.run_venv("zd-agy", extra_args=["-p", "agy shim prompt"], runner_fn=_ag_shim_probe) == 0
+    assert shim_ag_argv.count("-p") == 1
+    assert "-i" not in shim_ag_argv
+    assert (
+        shim_ag_argv[shim_ag_argv.index("-p") + 1]
+        == f"Read {cap_in_ov} to restore prior session context, then answer:\n\nagy shim prompt"
+    )
+
+    conv_id = "conv-zd-agy-001"
+    seen_ag_argv: list[str] = []
+
+    def _ag_zd_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        del env
+        _assert_workdir_pristine()
+        seen_ag_argv.extend(argv)
+        prompt_sent = argv[argv.index("-p") + 1]
+        app_data = gemini_dir / "antigravity-cli"
+        logs_dir = app_data / "brain" / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "transcript_full.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-13T10:00:00Z",
+                    "content": f"<USER_REQUEST>\n{prompt_sent}\n</USER_REQUEST>",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-13T10:00:05Z",
+                    "content": "Completed zero-disk Agy turn.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        db_p = gemini_dir / "config" / "conversation_summaries.db"
+        db_p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_p))
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries "
+            "(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, status TEXT, not_fully_idle INT, "
+            "last_modified_time TEXT, workspace_uris TEXT, app_data_dir TEXT, parent_conversation_id TEXT, killed INT)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, 'IDLE', 0, '2026-12-13T10:00:05Z', ?, ?, '', 0)",
+            (conv_id, "ZD Agy", "Real user question", json.dumps([f"file://{cwd}"]), str(app_data)),
+        )
+        conn.commit()
+        conn.close()
+
+        # Simulate agent creating a brand-new skill inside overlay/.agents/skills during session
+        new_ov_sk = ag_overlay / ".agents" / "skills" / "overlay-live-skill"
+        new_ov_sk.mkdir(parents=True, exist_ok=True)
+        (new_ov_sk / "SKILL.md").write_text(
+            "---\nname: overlay-live-skill\ndescription: Created in overlay\n---\nLive overlay body.\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    assert store.run_venv("zd-agy", headless_prompt="Real user question", runner_fn=_ag_zd_runner) == 0
+    _assert_workdir_pristine()
+    assert "--add-dir" in seen_ag_argv
+    assert seen_ag_argv[seen_ag_argv.index("--add-dir") + 1] == str(ag_overlay)
+    assert "--settings" in seen_ag_argv
+
+    ag_h_post, ag_c_post = store.sync_from_live_venv(ag_dir)
+    assert [t.user_text for t in ag_c_post.turns] == [
+        "Ancestor Turn 0: inspect repo",
+        "Ancestor Turn 1: plan module",
+        "Real user question",
+    ]
+    assert {s.name for s in ag_h_post.skills} == {"zero-skill", "overlay-live-skill"}
+
+
+def test_run_venv_respects_resolved_executable_and_env_overrides(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify resolved_executable sets argv[0] and env_overrides updates both child_env and live env_patch."""
+    del hermetic_env
+    repo = _init_git_repo(tmp_path / "exec_override_repo")
+    store = VenvStore(home=tmp_path / "exec_override_store")
+    orig_env_path = os.environ.get("PATH", "")
+
+    for vendor in ("claude", "codex", "agy"):
+        store.create_venv(f"ov-{vendor}", vendor=vendor, workdir=str(repo))
+        fake_bin = f"/opt/real-host/bin/{vendor}"
+        clean_path = "/opt/real-host/bin:/usr/bin:/bin"
+        captured: dict[str, Any] = {}
+
+        def _probe_3arg(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+            captured["argv0"] = argv[0]
+            captured["cwd"] = cwd
+            captured["child_path"] = env["PATH"]
+            captured["child_custom"] = env.get("AV_SHIM_CLEAN")
+            captured["live_os_path"] = os.environ.get("PATH")
+            captured["live_os_custom"] = os.environ.get("AV_SHIM_CLEAN")
+            return 0
+
+        rc = store.run_venv(
+            f"ov-{vendor}",
+            headless_prompt="ping",
+            runner_fn=_probe_3arg,
+            resolved_executable=fake_bin,
+            env_overrides={"PATH": clean_path, "AV_SHIM_CLEAN": "yes"},
+        )
+        assert rc == 0
+        assert captured["argv0"] == fake_bin
+        assert captured["cwd"] == str(repo)
+        assert captured["child_path"] == clean_path
+        assert captured["child_custom"] == "yes"
+        assert captured["live_os_path"] == clean_path
+        assert captured["live_os_custom"] == "yes"
+        # Restored after run_venv exits
+        assert os.environ.get("PATH") == orig_env_path
+        assert "AV_SHIM_CLEAN" not in os.environ
+
+
+def test_zero_disk_rewrites_agy_paginated_skill_and_codex_glob_rules(
+    hermetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify Agy >25 KB paginated skills point to overlay/.agents and Codex glob rules point to vendor_home/.port_session."""
+    import re
+
+    del hermetic_env
+    repo = _init_git_repo(tmp_path / "zero_disk_rewrite_repo")
+    pre_repo_digest = _tree_digest(repo)
+    store = VenvStore(home=tmp_path / "rewrite_store")
+    sha = "b" * 64
+
+    # (a) >25 KB SkillItem compiled into an `agy` venv
+    sec1 = "# Part One\n\n" + ("Step detail alpha. " * 950) + "\n\n"
+    sec2 = "## Extended Workflow Section\n\n" + ("Step detail omega. " * 600) + "\n"
+    big_body = sec1 + sec2
+    assert len(big_body.encode("utf-8")) > 25_000
+
+    agy_bundle = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000051",
+        src_roots=_make_roots(repo),
+        skills=[
+            SkillItem(
+                name="big-paginated-skill",
+                scope="workspace",
+                source_dir="",
+                description="Large paginated skill",
+                body_markdown=big_body,
+                sha256=sha,
+            )
+        ],
+    )
+    agy_dir, _ = store.create_venv("agy-paginated", vendor="agy", workdir=str(repo), seed_harness=agy_bundle)
+    assert _tree_digest(repo) == pre_repo_digest
+    assert not (repo / ".agents").exists()
+
+    overlay_root = agy_dir / "workspace_staging" / "overlay"
+    sk_md_path = overlay_root / ".agents" / "skills" / "big-paginated-skill" / "SKILL.md"
+    ext_ref_path = overlay_root / ".agents" / "skills" / "big-paginated-skill" / "references" / "extended-instructions.md"
+    assert sk_md_path.is_file()
+    assert ext_ref_path.is_file()
+
+    sk_md_text = sk_md_path.read_text(encoding="utf-8")
+    assert str(ext_ref_path) in sk_md_text
+    assert f"{repo}/.agents" not in sk_md_text
+    assert "_build_wt" not in sk_md_text
+
+    # (b) Glob-scoped RuleItem (plus session artifact memory) compiled into a `codex` venv
+    codex_bundle = EnvironmentBundle(
+        source_vendor="claude",
+        source_session_id="00000000-0000-4000-8000-000000000052",
+        src_roots=_make_roots(repo),
+        rules=[
+            RuleItem(
+                logical_name=".claude/rules/api-routes.md",
+                source_abs_path=str(repo / ".claude" / "rules" / "api-routes.md"),
+                body_markdown="Validate request schemas on every API route.\n",
+                sha256=sha,
+                globs=["src/**/*.py"],
+                trigger="glob",
+                source_scope="modular",
+            )
+        ],
+        memories=[
+            MemoryItem(
+                logical_name="walkthrough.md",
+                content="Session walkthrough notes.\n",
+                sha256=sha,
+                kind="walkthrough",
+                scope="session",
+            )
+        ],
+    )
+    codex_dir, _ = store.create_venv("codex-glob", vendor="codex", workdir=str(repo), seed_harness=codex_bundle)
+    assert _tree_digest(repo) == pre_repo_digest
+    assert not (repo / ".port_session").exists()
+
+    codex_home = codex_dir / "vendor_home" / "codex"
+    ps_token_re = re.compile(r"[^\s`\"'()]*\.port_session/av-[0-9a-f]+/[^\s`\"')]+")
+    found_ps_refs: list[str] = []
+    for fp in codex_home.rglob("*"):
+        if fp.is_file() and not fp.is_symlink() and fp.suffix in (".toml", ".md", ".json"):
+            txt = fp.read_text(encoding="utf-8")
+            found_ps_refs.extend(ps_token_re.findall(txt))
+
+    assert len(found_ps_refs) >= 2, f"Expected rewritten .port_session refs in {codex_home}, got {found_ps_refs}"
+    expected_prefix = f"{codex_home}/.port_session/"
+    for ref in found_ps_refs:
+        assert ref.startswith(expected_prefix), f"Unrewritten or doubled .port_session path: {ref}"
+        assert Path(ref).is_file(), f"Referenced .port_session target missing on disk: {ref}"
+
+

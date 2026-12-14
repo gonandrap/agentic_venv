@@ -62,6 +62,7 @@ from agentic_venv.venv_store import (
     _SAFE_VENV_NAME_RE,
     _compile_venv_runtime,
     _isolated_vendor_env,
+    _list_skill_dir_names,
     _load_embedded_files,
     _persist_embedded_files,
     _synthesize_isolated_session,
@@ -263,6 +264,7 @@ def import_avenv(
     install_missing: Literal["ask", "auto", "skip"] = "skip",
     prompt_fn: Callable[[str], str] | None = None,
     getpass_fn: Callable[[str], str] | None = None,
+    skip_git_unpack: bool = False,
 ) -> tuple[Path, VenvMetadata]:
     """Import a `.avenv` archive into a new isolated `agentic-venv` with git provisioning and onboarding."""
     if to_vendor not in ("claude", "codex", "agy"):
@@ -330,7 +332,8 @@ def import_avenv(
 
         try:
             if not new_worktree:
-                if "worktree" in eff_parts and loaded.git_dir is not None:
+                should_skip_git = bool(skip_git_unpack and clone_into is None)
+                if "worktree" in eff_parts and loaded.git_dir is not None and not should_skip_git:
                     _unpack_git_for_target(
                         loaded.git_dir,
                         loaded.git_meta,
@@ -339,10 +342,11 @@ def import_avenv(
                         clone_if_missing=bool(clone_into is not None or not target_path.exists()),
                         preserve_existing_env_secrets=True,
                     )
-                else:
+                elif not target_path.exists():
                     target_path.mkdir(parents=True, exist_ok=True)
 
-                _prompt_dotenv_set_me(loaded, target_path, install_missing, getpass_fn)
+                if not should_skip_git:
+                    _prompt_dotenv_set_me(loaded, target_path, install_missing, getpass_fn)
 
                 venv_dir, meta = store.create_venv(
                     name=name,
@@ -441,6 +445,7 @@ def switch_venv(
             new_worktree=new_worktree,
             on_unmapped=on_unmapped,
             install_missing="skip",
+            skip_git_unpack=not bool(new_worktree),
         )
 
         src_wd = Path(src_meta.workdir_realpath)
@@ -865,6 +870,13 @@ def apply_avenv_into_venv(
             st_meta["cli_flags"] = list(env_res.cli_flags)
             st_meta["native_injected_turns"] = native_injected
             st_meta["claude_resume_arg"] = claude_resume
+            st_meta["compiled_overlay_skills"] = _list_skill_dir_names(
+                venv_dir / "workspace_staging" / "overlay" / ".agents" / "skills"
+            )
+            st_meta["compiled_vendor_home_skills"] = sorted(
+                set(_list_skill_dir_names(venv_dir / "vendor_home" / "claude" / "skills"))
+                | set(_list_skill_dir_names(venv_dir / "vendor_home" / "codex" / "skills"))
+            )
             st_meta["created_dirs"] = []
             store._write_staging_meta(venv_dir, st_meta)
 

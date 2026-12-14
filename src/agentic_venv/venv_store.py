@@ -131,17 +131,46 @@ def _temp_environ(overrides: dict[str, str | None]) -> Iterator[None]:
                 os.environ[k] = prev
 
 
+def _strip_dir_from_path(raw_path: str, target_dir: Path) -> str:
+    if not raw_path:
+        return ""
+    raw_t = os.path.normpath(str(target_dir))
+    try:
+        canon_t = canonical_path(target_dir)
+    except OSError:
+        canon_t = raw_t
+    kept: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        norm_e = os.path.normpath(entry)
+        if norm_e == raw_t or norm_e == canon_t:
+            continue
+        try:
+            if canonical_path(entry) == canon_t:
+                continue
+        except OSError:
+            pass
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 @contextlib.contextmanager
 def _isolated_vendor_env(venv_dir: Path) -> Iterator[dict[str, str]]:
     claude_cfg = ensure_dir_0700(venv_dir / "vendor_home" / "claude")
     codex_cfg = ensure_dir_0700(venv_dir / "vendor_home" / "codex")
     claude_tmp = ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp")
+    cleaned_path = _strip_dir_from_path(os.environ.get("PATH", ""), venv_dir / "bin")
+    active_dir = os.environ.get("AGENTIC_VENV_DIR", "").strip()
+    if active_dir:
+        cleaned_path = _strip_dir_from_path(cleaned_path, Path(active_dir) / "bin")
     overrides: dict[str, str] = {
         "CLAUDE_CONFIG_DIR": str(claude_cfg),
         "CODEX_HOME": str(codex_cfg),
         "CLAUDE_CODE_TMPDIR": str(claude_tmp),
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "PATH": cleaned_path,
     }
     with _temp_environ(overrides):  # type: ignore[arg-type]
         yield overrides
@@ -580,6 +609,26 @@ def _rewrite_tree_text(root: Path, old_sub: str, new_sub: str) -> None:
                     os.chmod(fp, mode)
 
 
+def _rewrite_tree_regex(root: Path, pattern: re.Pattern[str], replacement: str) -> None:
+    if not root.is_dir():
+        return
+    for cur_r, _, fnames in os.walk(root, followlinks=False):
+        for fn in fnames:
+            fp = Path(cur_r) / fn
+            if os.path.islink(fp) or not fp.is_file():
+                continue
+            if fp.suffix in (".md", ".json", ".toml", ".py", ".sh", ".rules", ".txt"):
+                try:
+                    txt = fp.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                new_txt, count = pattern.subn(lambda _m: replacement, txt)
+                if count > 0 and new_txt != txt:
+                    mode = stat.S_IMODE(fp.stat().st_mode)
+                    atomic_write_0600(fp, new_txt)
+                    os.chmod(fp, mode)
+
+
 def _move_tree_contents(src_dir: Path, dst_dir: Path) -> None:
     if not src_dir.is_dir():
         return
@@ -856,6 +905,7 @@ def _compile_venv_runtime(
                 else:
                     atomic_write_0600(agy_settings_dst, "{}\n")
                 env_res.cli_flags = _ensure_flag_pair(env_res.cli_flags, "--settings", str(agy_settings_dst))
+                env_res.cli_flags = _ensure_flag_pair(env_res.cli_flags, "--add-dir", str(overlay_root))
 
             elif vendor == "claude":
                 native_ev_names = ("Notification", "notify", "WorktreeCreate", "WorktreeRemove")
@@ -900,6 +950,41 @@ def _compile_venv_runtime(
                 env_res = ClaudeAdapter().write_environment(compile_bundle, build_roots, str(build_wt), ids, tx, opts)
 
                 claude_home = venv_dir / "vendor_home" / "claude"
+                ws_cl_skills = build_wt / ".claude" / "skills"
+                if ws_cl_skills.is_dir():
+                    _move_tree_contents(ws_cl_skills, ensure_dir_0700(claude_home / "skills"))
+                    shutil.rmtree(ws_cl_skills, ignore_errors=True)
+                ws_cl_agents = build_wt / ".claude" / "agents"
+                if ws_cl_agents.is_dir():
+                    _move_tree_contents(ws_cl_agents, ensure_dir_0700(claude_home / "agents"))
+                    shutil.rmtree(ws_cl_agents, ignore_errors=True)
+
+                claude_plugin_dir = ensure_dir_0700(venv_dir / "vendor_home" / "claude-plugin")
+                ensure_dir_0700(claude_plugin_dir / ".claude-plugin")
+                atomic_write_0600(
+                    claude_plugin_dir / ".claude-plugin" / "plugin.json",
+                    json.dumps(
+                        {
+                            "name": "av",
+                            "version": "0.2.0",
+                            "description": "agentic-venv session bundle",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                )
+                if (claude_home / "skills").is_dir():
+                    _move_tree_contents(claude_home / "skills", ensure_dir_0700(claude_plugin_dir / "skills"))
+                if (claude_home / "agents").is_dir():
+                    _move_tree_contents(claude_home / "agents", ensure_dir_0700(claude_plugin_dir / "agents"))
+                if any(
+                    p.is_file()
+                    for sub_n in ("skills", "agents")
+                    if (claude_plugin_dir / sub_n).is_dir()
+                    for p in (claude_plugin_dir / sub_n).rglob("*")
+                ):
+                    env_res.cli_flags = _ensure_flag_pair(env_res.cli_flags, "--plugin-dir", str(claude_plugin_dir))
+
                 hooks_src = build_wt / ".port_session" / ids.port_id / "hooks"
                 hooks_dst = ensure_dir_0700(claude_home / "hooks")
                 if hooks_src.is_dir():
@@ -1039,9 +1124,45 @@ def _compile_venv_runtime(
                                 f'prefix_rule(\n    pattern = {json.dumps(toks)},\n    decision = "{dec_map[pr.decision]}",\n)'
                             )
                 if starlark_blocks:
-                    rl_f = build_wt / ".codex" / "rules" / f"{ids.port_id}.rules"
+                    rl_f = ensure_dir_0700(codex_home / "rules") / f"{ids.port_id}.rules"
                     atomic_write_0600(rl_f, "\n".join(starlark_blocks) + "\n")
                     os.chmod(rl_f, 0o644)
+                ws_cx_rules = build_wt / ".codex" / "rules"
+                if ws_cx_rules.is_dir():
+                    _move_tree_contents(ws_cx_rules, ensure_dir_0700(codex_home / "rules"))
+                    shutil.rmtree(ws_cx_rules, ignore_errors=True)
+
+                for ws_sk_src in (build_wt / ".agents" / "skills", build_wt / ".codex" / "skills"):
+                    if ws_sk_src.is_dir():
+                        _move_tree_contents(ws_sk_src, ensure_dir_0700(codex_home / "skills"))
+                        shutil.rmtree(ws_sk_src, ignore_errors=True)
+
+                cx_agents_md = codex_home / "AGENTS.md"
+                existing_ag_txt = cx_agents_md.read_text(encoding="utf-8") if cx_agents_md.is_file() else ""
+                ag_chunks: list[str] = [existing_ag_txt.strip()] if existing_ag_txt.strip() else []
+                for wt_ag_name in ("AGENTS.md", "AGENTS.override.md"):
+                    wt_ag_f = build_wt / wt_ag_name
+                    if wt_ag_f.is_file():
+                        wt_txt = wt_ag_f.read_text(encoding="utf-8", errors="replace").strip()
+                        if wt_txt and all(wt_txt not in c for c in ag_chunks):
+                            ag_chunks.append(wt_txt)
+                        wt_ag_f.unlink()
+                for r_item in compile_bundle.rules:
+                    r_txt = r_item.body_markdown.strip()
+                    if r_txt and all(r_txt not in c for c in ag_chunks):
+                        ag_chunks.append(r_txt)
+                if ag_chunks:
+                    atomic_write_0600(cx_agents_md, "\n\n---\n\n".join(ag_chunks) + "\n")
+
+                if (build_wt / ".port_session").is_dir():
+                    _move_tree_contents(build_wt / ".port_session", ensure_dir_0700(codex_home / ".port_session"))
+                    shutil.rmtree(build_wt / ".port_session", ignore_errors=True)
+                for empty_cx_dir in (build_wt / ".agents", build_wt / ".codex"):
+                    if empty_cx_dir.is_dir():
+                        try:
+                            empty_cx_dir.rmdir()
+                        except OSError:
+                            pass
 
                 cfg_path = codex_home / "config.toml"
                 trust_paths = [workdir_realpath]
@@ -1103,14 +1224,66 @@ def _compile_venv_runtime(
                         sww["writable_roots"] = cur_roots
                         atomic_write_0600(prof_p, tomlkit.dumps(prof_doc))
 
+        if vendor == "codex":
+            target_ps_dir = f"{venv_dir / 'vendor_home' / 'codex'}/.port_session/{ids.port_id}"
+            _rewrite_tree_text(
+                build_wt,
+                f"{build_wt}/.port_session",
+                f"{venv_dir / 'vendor_home' / 'codex'}/.port_session",
+            )
+            _rewrite_tree_text(
+                venv_dir / "vendor_home",
+                f"{build_wt}/.port_session",
+                f"{venv_dir / 'vendor_home' / 'codex'}/.port_session",
+            )
+        else:
+            target_ps_dir = f"{overlay_root}/.port_session/{ids.port_id}"
+            _rewrite_tree_text(build_wt, f"{build_wt}/.agents", f"{overlay_root}/.agents")
+            _rewrite_tree_text(venv_dir / "vendor_home", f"{build_wt}/.agents", f"{overlay_root}/.agents")
+            _rewrite_tree_text(build_wt, f"{build_wt}/.port_session", f"{overlay_root}/.port_session")
+            _rewrite_tree_text(
+                venv_dir / "vendor_home",
+                f"{build_wt}/.port_session",
+                f"{overlay_root}/.port_session",
+            )
         _rewrite_tree_text(build_wt, str(build_wt), workdir_realpath)
         _rewrite_tree_text(venv_dir / "vendor_home", str(build_wt), workdir_realpath)
-        env_res.cli_flags = [tok.replace(str(build_wt), workdir_realpath) for tok in env_res.cli_flags]
+        ps_rel_re = re.compile(rf"(?<![/\w.-])\.port_session/{re.escape(ids.port_id)}\b")
+        _rewrite_tree_regex(build_wt, ps_rel_re, target_ps_dir)
+        _rewrite_tree_regex(venv_dir / "vendor_home", ps_rel_re, target_ps_dir)
+        env_res.cli_flags = [
+            ps_rel_re.sub(lambda _m: target_ps_dir, tok.replace(str(build_wt), workdir_realpath))
+            for tok in env_res.cli_flags
+        ]
         _move_tree_contents(build_wt, overlay_root)
+        if vendor == "claude" and any(p.is_file() for p in overlay_root.rglob("*")):
+            env_res.cli_flags = _ensure_flag_pair(env_res.cli_flags, "--add-dir", str(overlay_root))
         return env_res
     finally:
         shutil.rmtree(build_wt, ignore_errors=True)
         shutil.rmtree(tx_dir, ignore_errors=True)
+
+
+def _list_skill_dir_names(skills_base: Path) -> list[str]:
+    if not skills_base.is_dir():
+        return []
+    return sorted(d.name for d in skills_base.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
+
+
+def _inject_agy_capsule_into_extra(extra: list[str], cap_prefix: str) -> tuple[list[str], bool]:
+    out = list(extra)
+    for idx, tok in enumerate(out):
+        if tok in ("-p", "--print", "--prompt", "-i") and idx + 1 < len(out):
+            if not out[idx + 1].startswith(cap_prefix):
+                out[idx + 1] = f"{cap_prefix}{out[idx + 1]}"
+            return out, True
+        for eq_flag in ("--print=", "--prompt="):
+            if tok.startswith(eq_flag):
+                raw_v = tok[len(eq_flag) :]
+                if not raw_v.startswith(cap_prefix):
+                    out[idx] = f"{eq_flag}{cap_prefix}{raw_v}"
+                return out, True
+    return out, False
 
 
 def _scan_workdir_skill_names(workdir: Path) -> list[str]:
@@ -1199,9 +1372,11 @@ class VenvStore:
             if not raw:
                 raise AgenticVenvError("ERR_VENV_NOT_FOUND", "Empty venv reference.", ExitCode.PREFLIGHT_BLOCKED)
             p_cand = Path(raw).expanduser()
-            if "/" in raw or os.sep in raw or raw.startswith(".") or (p_cand / "venv.json").is_file():
+            if "/" in raw or os.sep in raw or raw.startswith("."):
                 candidates.append(p_cand)
             candidates.append(self.envs_dir / raw)
+            if p_cand not in candidates and (p_cand / "venv.json").is_file():
+                candidates.append(p_cand)
 
         for cand in candidates:
             vjson = cand / "venv.json"
@@ -1494,6 +1669,11 @@ class VenvStore:
             with _isolated_vendor_env(venv_dir):
                 host_warns = detect_host_globals(vendor)
 
+            compiled_ov_skills = _list_skill_dir_names(venv_dir / "workspace_staging" / "overlay" / ".agents" / "skills")
+            compiled_vh_skills = sorted(
+                set(_list_skill_dir_names(venv_dir / "vendor_home" / "claude" / "skills"))
+                | set(_list_skill_dir_names(venv_dir / "vendor_home" / "codex" / "skills"))
+            )
             self._write_staging_meta(
                 venv_dir,
                 {
@@ -1505,6 +1685,8 @@ class VenvStore:
                     "native_injected_turns": native_injected,
                     "claude_resume_arg": claude_resume_arg,
                     "baseline_workdir_skills": baseline_skills,
+                    "compiled_overlay_skills": compiled_ov_skills,
+                    "compiled_vendor_home_skills": compiled_vh_skills,
                     "created_dirs": [],
                 },
             )
@@ -1656,13 +1838,6 @@ class VenvStore:
             env_res=env_res,
             ids=ids,
         )
-        if meta.vendor == "agy" and meta.overlay_mounted:
-            cap_src = real_venv / "workspace_staging" / "overlay" / ".agentic_venv" / "capsule.md"
-            if cap_src.is_file():
-                cap_dst = Path(meta.workdir_realpath) / ".agentic_venv" / "capsule.md"
-                atomic_write_0600(cap_dst, cap_src.read_bytes())
-                if ".agentic_venv/capsule.md" not in meta.overlay_created_relpaths:
-                    meta.overlay_created_relpaths.append(".agentic_venv/capsule.md")
 
         st_meta["native_injected_turns"] = native_injected
         st_meta["claude_resume_arg"] = claude_resume
@@ -1691,6 +1866,13 @@ class VenvStore:
         return VenvStore._find_claude_ledger_path(venv_dir, session_id) is not None
 
     @staticmethod
+    def _has_claude_projects_ledger(venv_dir: Path, session_id: str | None) -> bool:
+        if not session_id:
+            return False
+        proj_root = venv_dir / "vendor_home" / "claude" / "projects"
+        return proj_root.is_dir() and any(proj_root.glob(f"*/{session_id}.jsonl"))
+
+    @staticmethod
     def _has_codex_rollout(venv_dir: Path, session_id: str | None) -> bool:
         if not session_id:
             return False
@@ -1704,6 +1886,8 @@ class VenvStore:
         extra_args: list[str] | None = None,
         strict_isolation: bool = False,
         runner_fn: Callable[..., int] | None = None,
+        resolved_executable: str | None = None,
+        env_overrides: dict[str, str] | None = None,
     ) -> int:
         venv_dir, meta = self.load_venv(name_or_prefix)
         host_claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or (Path.home() / ".claude"))
@@ -1741,6 +1925,7 @@ class VenvStore:
         cli_flags = list(st_meta.get("cli_flags") or [])
         scope_mode = str(st_meta.get("scope") or "empty")
         extra = list(extra_args or [])
+        exe = resolved_executable or meta.vendor
 
         use_macos_keychain_bridge = (
             meta.vendor == "claude"
@@ -1754,14 +1939,13 @@ class VenvStore:
         host_cl_slug_dir = host_claude_dir / "projects" / encode_claude_project_slug(meta.workdir_realpath)
         pre_host_cl_slug_existed = host_cl_slug_dir.exists()
 
-        if not meta.worktree_managed and not meta.overlay_mounted:
-            self.mount_overlay(venv_dir)
-
         try:
             child_env = os.environ.copy()
+            env_patch: dict[str, str | None] = {}
             if meta.vendor == "claude":
                 child_env["CLAUDE_CODE_TMPDIR"] = str(ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp"))
-                argv = ["claude"]
+                child_env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1"
+                argv = [exe]
                 assert meta.pinned_session_id is not None
                 ledger_p = self._find_claude_ledger_path(venv_dir, meta.pinned_session_id)
                 if use_macos_keychain_bridge:
@@ -1770,15 +1954,20 @@ class VenvStore:
                     ws_mcp = Path(meta.workdir_realpath) / ".mcp.json"
                     if scope_mode in ("project", "both") and ws_mcp.is_file() and "--mcp-config" not in cli_flags:
                         argv.extend(["--mcp-config", str(ws_mcp)])
+                    argv.extend(cli_flags)
                     if ledger_p is not None:
                         argv.extend(["--resume", str(ledger_p)])
                     else:
                         argv.extend(["--session-id", meta.pinned_session_id])
-                    env_patch = {"CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"]}
+                    env_patch = {
+                        "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
+                        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1",
+                    }
                 else:
                     child_env["CLAUDE_CONFIG_DIR"] = str(venv_dir / "vendor_home" / "claude")
                     if scope_mode in ("empty", "user"):
                         argv.extend(["--setting-sources", "user,local"])
+                    argv.extend(cli_flags)
                     if ledger_p is not None:
                         res_arg = str(st_meta.get("claude_resume_arg") or meta.pinned_session_id)
                         argv.extend(["--resume", res_arg])
@@ -1787,8 +1976,8 @@ class VenvStore:
                     env_patch = {
                         "CLAUDE_CONFIG_DIR": child_env["CLAUDE_CONFIG_DIR"],
                         "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
+                        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1",
                     }
-                argv.extend(cli_flags)
                 if headless_prompt is not None:
                     argv.extend(["-p", headless_prompt])
                 argv.extend(extra)
@@ -1812,7 +2001,7 @@ class VenvStore:
                         else:
                             exec_flags.append(tok_cf)
                             idx_cf += 1
-                    argv = ["codex", "exec", "-C", meta.workdir_realpath, *exec_flags, "--trust"]
+                    argv = [exe, "exec", "-C", meta.workdir_realpath, *exec_flags, "--trust"]
                     if headless_prompt is not None:
                         if has_rollout and meta.pinned_session_id:
                             argv.extend(["resume", meta.pinned_session_id])
@@ -1820,86 +2009,99 @@ class VenvStore:
                         argv.extend(extra)
                     else:
                         ex_pos = extra.index("exec")
-                        argv.extend([*extra[:ex_pos], *extra[ex_pos + 1 :]])
+                        rem_extra = [*extra[:ex_pos], *extra[ex_pos + 1 :]]
+                        if has_rollout and meta.pinned_session_id and "resume" not in rem_extra:
+                            argv.extend(["resume", meta.pinned_session_id])
+                        argv.extend(rem_extra)
                 else:
-                    argv = ["codex", "--no-daemon", "-C", meta.workdir_realpath, *cli_flags]
+                    argv = [exe, "--no-daemon", "-C", meta.workdir_realpath, *cli_flags]
                     if has_rollout and meta.pinned_session_id:
                         argv.extend(["resume", meta.pinned_session_id])
                     argv.extend(extra)
                 env_patch = {"CODEX_HOME": child_env["CODEX_HOME"]}
 
             else:  # meta.vendor == "agy"
-                cap_in_wd = Path(meta.workdir_realpath) / ".agentic_venv" / "capsule.md"
-                argv = ["agy", *cli_flags]
+                cap_in_ov = venv_dir / "workspace_staging" / "overlay" / ".agentic_venv" / "capsule.md"
+                need_cap = (not meta.pinned_session_id) and cap_in_ov.is_file()
+                cap_prefix = f"Read {cap_in_ov} to restore prior session context, then answer:\n\n"
+                argv = [exe, *cli_flags]
                 if meta.pinned_session_id:
                     argv.extend(["--resume", meta.pinned_session_id])
                 if headless_prompt is not None:
-                    eff_prompt = (
-                        f"Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\n{headless_prompt}"
-                        if (not meta.pinned_session_id and cap_in_wd.is_file())
-                        else headless_prompt
-                    )
+                    eff_prompt = f"{cap_prefix}{headless_prompt}" if need_cap else headless_prompt
                     argv.extend(["-p", eff_prompt, *extra])
-                else:
-                    if not meta.pinned_session_id and cap_in_wd.is_file():
+                elif need_cap:
+                    patched_extra, had_prompt_flag = _inject_agy_capsule_into_extra(extra, cap_prefix)
+                    if had_prompt_flag:
+                        argv.extend(patched_extra)
+                    else:
                         argv.extend(
                             [
                                 "-i",
-                                "Read .agentic_venv/capsule.md to restore session context, verify active tasks and git state, and continue.",
+                                f"Read {cap_in_ov} to restore prior session context and summarize our next step.",
+                                *extra,
                             ]
                         )
+                else:
                     argv.extend(extra)
                 env_patch = {}
+
+            if env_overrides:
+                child_env.update(env_overrides)
+                env_patch.update(env_overrides)
 
             with _temp_environ(env_patch):
                 return _invoke_runner(runner_fn, argv, meta.workdir_realpath, child_env)
         finally:
-            try:
-                _, cur_meta = self.load_venv(venv_dir)
-                if cur_meta.vendor == "agy" and cur_meta.pinned_session_id is None:
-                    try:
-                        post_summaries = AgyAdapter().discover_sessions(cur_meta.workdir_realpath)
-                        for summ in post_summaries:
-                            if summ.session_id not in pre_agy_ids:
-                                cur_meta.pinned_session_id = summ.session_id
-                                self._save_meta(venv_dir, cur_meta)
-                                break
-                    except AgenticVenvError:
-                        pass
-                elif cur_meta.vendor == "codex" and not self._has_codex_rollout(venv_dir, cur_meta.pinned_session_id):
-                    with _isolated_vendor_env(venv_dir):
-                        found_cx = CodexAdapter().discover_sessions(
-                            cur_meta.workdir_realpath, include_all=True, include_exec=True
-                        )
-                    if found_cx:
-                        cur_meta.pinned_session_id = found_cx[0].session_id
-                        self._save_meta(venv_dir, cur_meta)
-                elif cur_meta.vendor == "claude":
-                    if use_macos_keychain_bridge and cur_meta.pinned_session_id:
-                        sid_c = cur_meta.pinned_session_id
-                        host_jf = host_cl_slug_dir / f"{sid_c}.jsonl"
-                        if host_jf.is_file():
-                            dst_slug = ensure_dir_0700(
-                                venv_dir / "vendor_home" / "claude" / "projects" / host_cl_slug_dir.name
-                            )
-                            shutil.move(str(host_jf), str(dst_slug / f"{sid_c}.jsonl"))
-                            host_aux = host_cl_slug_dir / sid_c
-                            if host_aux.is_dir():
-                                shutil.move(str(host_aux), str(dst_slug / sid_c))
-                            if not pre_host_cl_slug_existed:
-                                shutil.rmtree(host_cl_slug_dir, ignore_errors=True)
-                    if not self._has_claude_ledger(venv_dir, cur_meta.pinned_session_id):
-                        with _isolated_vendor_env(venv_dir):
-                            found_cl = ClaudeAdapter().discover_sessions(cur_meta.workdir_realpath, include_all=True)
-                        if found_cl:
-                            cur_meta.pinned_session_id = found_cl[0].session_id
+            _, cur_meta = self.load_venv(venv_dir)
+            if cur_meta.vendor == "agy" and cur_meta.pinned_session_id is None:
+                try:
+                    post_summaries = AgyAdapter().discover_sessions(cur_meta.workdir_realpath)
+                    for summ in post_summaries:
+                        if summ.session_id not in pre_agy_ids:
+                            cur_meta.pinned_session_id = summ.session_id
                             self._save_meta(venv_dir, cur_meta)
+                            break
+                except AgenticVenvError:
+                    pass
+            elif cur_meta.vendor == "codex" and not self._has_codex_rollout(venv_dir, cur_meta.pinned_session_id):
+                with _isolated_vendor_env(venv_dir):
+                    found_cx = CodexAdapter().discover_sessions(
+                        cur_meta.workdir_realpath, include_all=True, include_exec=True
+                    )
+                if found_cx:
+                    cur_meta.pinned_session_id = found_cx[0].session_id
+                    self._save_meta(venv_dir, cur_meta)
+            elif cur_meta.vendor == "claude":
+                if use_macos_keychain_bridge and cur_meta.pinned_session_id:
+                    sid_c = cur_meta.pinned_session_id
+                    host_jf = host_cl_slug_dir / f"{sid_c}.jsonl"
+                    if host_jf.is_file():
+                        dst_slug = ensure_dir_0700(
+                            venv_dir / "vendor_home" / "claude" / "projects" / host_cl_slug_dir.name
+                        )
+                        shutil.move(str(host_jf), str(dst_slug / f"{sid_c}.jsonl"))
+                        host_aux = host_cl_slug_dir / sid_c
+                        if host_aux.is_dir():
+                            shutil.move(str(host_aux), str(dst_slug / sid_c))
+                        if not pre_host_cl_slug_existed:
+                            shutil.rmtree(host_cl_slug_dir, ignore_errors=True)
+                if not self._has_claude_projects_ledger(venv_dir, cur_meta.pinned_session_id):
+                    with _isolated_vendor_env(venv_dir):
+                        found_cl = ClaudeAdapter().discover_sessions(cur_meta.workdir_realpath, include_all=True)
+                    if found_cl:
+                        cur_meta.pinned_session_id = found_cl[0].session_id
+                        self._save_meta(venv_dir, cur_meta)
+                        cur_st_meta = self._read_staging_meta(venv_dir)
+                        cur_st_meta["claude_resume_arg"] = found_cl[0].session_id
+                        self._write_staging_meta(venv_dir, cur_st_meta)
+                elif cur_meta.pinned_session_id:
+                    cur_st_meta = self._read_staging_meta(venv_dir)
+                    if cur_st_meta.get("claude_resume_arg") != cur_meta.pinned_session_id:
+                        cur_st_meta["claude_resume_arg"] = cur_meta.pinned_session_id
+                        self._write_staging_meta(venv_dir, cur_st_meta)
 
-                self.sync_from_live_venv(venv_dir)
-            finally:
-                _, latest_meta = self.load_venv(venv_dir)
-                if not latest_meta.worktree_managed and latest_meta.overlay_mounted:
-                    self.unmount_overlay(venv_dir)
+            self.sync_from_live_venv(venv_dir)
 
 
     def sync_from_live_venv(self, venv_dir: Path) -> tuple[EnvironmentBundle, SessionIR]:
@@ -1937,9 +2139,14 @@ class VenvStore:
                     native_offset = int(st_meta.get("native_injected_turns", ancestor_count))
                 delta_turns = [t.model_copy(deep=True) for t in live_ir.turns[native_offset:]]
                 if meta.vendor == "agy" and delta_turns:
-                    cap_prefix = "Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\n"
-                    if delta_turns[0].user_text.startswith(cap_prefix):
-                        delta_turns[0].user_text = delta_turns[0].user_text[len(cap_prefix) :]
+                    cap_in_ov = real_venv / "workspace_staging" / "overlay" / ".agentic_venv" / "capsule.md"
+                    for cap_prefix in (
+                        f"Read {cap_in_ov} to restore prior session context, then answer:\n\n",
+                        "Read .agentic_venv/capsule.md to restore prior session context, then answer:\n\n",
+                    ):
+                        if delta_turns[0].user_text.startswith(cap_prefix):
+                            delta_turns[0].user_text = delta_turns[0].user_text[len(cap_prefix) :]
+                            break
 
                 combined_turns: list[IRTurn] = [
                     t.model_copy(deep=True, update={"turn_index": idx})
@@ -2044,21 +2251,24 @@ class VenvStore:
                                     existing_mem_by_name[rel_sc] = len(harness_ir.memories)
                                     harness_ir.memories.append(sc_item)
 
-            # Discover newly created runtime skills (excluding pre-existing repo baseline & mounted overlay)
+            # Discover newly created runtime skills (excluding pre-existing repo baseline & pre-compiled skills)
             baseline_skills = set(st_meta.get("baseline_workdir_skills") or [])
+            compiled_ov_skills = set(st_meta.get("compiled_overlay_skills") or [])
+            compiled_vh_skills = set(st_meta.get("compiled_vendor_home_skills") or [])
             overlay_rels = set(meta.overlay_created_relpaths)
             known_skills = {s.name for s in harness_ir.skills}
             wd_path = Path(meta.workdir_realpath)
             new_emb: dict[str, bytes] = {}
 
-            skill_scan_targets: list[tuple[Path, str, bool]] = [
-                (wd_path / ".claude" / "skills", "workspace", True),
-                (wd_path / ".agents" / "skills", "workspace", True),
-                (wd_path / ".codex" / "skills", "workspace", True),
-                (real_venv / "vendor_home" / "claude" / "skills", "global", False),
-                (real_venv / "vendor_home" / "codex" / "skills", "global", False),
+            skill_scan_targets: list[tuple[Path, str, str]] = [
+                (wd_path / ".claude" / "skills", "workspace", "wd"),
+                (wd_path / ".agents" / "skills", "workspace", "wd"),
+                (wd_path / ".codex" / "skills", "workspace", "wd"),
+                (real_venv / "workspace_staging" / "overlay" / ".agents" / "skills", "workspace", "overlay"),
+                (real_venv / "vendor_home" / "claude" / "skills", "global", "vh"),
+                (real_venv / "vendor_home" / "codex" / "skills", "global", "vh"),
             ]
-            for sk_base, sk_scope, is_wd in skill_scan_targets:
+            for sk_base, sk_scope, origin_kind in skill_scan_targets:
                 if not sk_base.is_dir():
                     continue
                 for sk_dir in sorted(sk_base.iterdir(), key=lambda p: p.name):
@@ -2067,9 +2277,15 @@ class VenvStore:
                     sk_md = sk_dir / "SKILL.md"
                     if not sk_md.is_file():
                         continue
-                    if is_wd:
+                    if origin_kind == "wd":
                         rel_md = sk_md.relative_to(wd_path).as_posix()
                         if sk_dir.name in baseline_skills or rel_md in overlay_rels:
+                            continue
+                    elif origin_kind == "overlay":
+                        if sk_dir.name in compiled_ov_skills:
+                            continue
+                    elif origin_kind == "vh":
+                        if sk_dir.name in compiled_vh_skills:
                             continue
                     raw_sk = sk_md.read_text(encoding="utf-8", errors="replace")
                     fm, body = parse_frontmatter(raw_sk)

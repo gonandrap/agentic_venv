@@ -799,8 +799,20 @@ class ClaudeAdapter:
         return m.group(1) if m else out.split()[0]
 
     def _locate_session_file(self, session_ref: str) -> tuple[str, Path]:
-        projects_dir = self._claude_dir() / "projects"
+        claude_dir = self._claude_dir()
+        projects_dir = claude_dir / "projects"
+
+        def _bootstrap_fallback() -> tuple[str, Path] | None:
+            if claude_dir.name == "claude" and "/" not in session_ref and os.sep not in session_ref and ".." not in session_ref:
+                boot_cand = claude_dir.parent / "claude-bootstrap" / f"{session_ref}.jsonl"
+                if boot_cand.is_file():
+                    return boot_cand.stem, boot_cand
+            return None
+
         if not projects_dir.is_dir():
+            boot_hit = _bootstrap_fallback()
+            if boot_hit is not None:
+                return boot_hit
             raise PortSessionError(
                 "ERR_SESSION_NOT_FOUND",
                 f"Claude session '{session_ref}' not found (no projects directory).",
@@ -857,6 +869,9 @@ class ClaudeAdapter:
                 f"Ambiguous Claude session reference '{session_ref}'.",
                 ExitCode.PREFLIGHT_BLOCKED,
             )
+        boot_hit = _bootstrap_fallback()
+        if boot_hit is not None:
+            return boot_hit
         raise PortSessionError(
             "ERR_SESSION_NOT_FOUND",
             f"Claude session '{session_ref}' not found.",

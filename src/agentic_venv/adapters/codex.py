@@ -532,7 +532,7 @@ class CodexAdapter:
                         or ("codex-app-server" in comm_args and (session_id in comm_args or (rollout_real and rollout_real in comm_args)))
                     ):
                         fg_signals.append(f"ps:pid={parts[0]}")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
         if rollout_real:
@@ -551,7 +551,7 @@ class CodexAdapter:
                     elif fl.startswith("a") and cur_pid and cur_pid != my_pid:
                         if any(ch in fl[1:] for ch in ("w", "u")):
                             fg_signals.append(f"lsof:pid={cur_pid}")
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
         q_rows = _ro_query(codex_home / "queue_1.sqlite", "SELECT id FROM queued_items WHERE thread_id = ? LIMIT 1", (session_id,))
@@ -1872,7 +1872,7 @@ class CodexAdapter:
                     elif fl.startswith("a") and cur_pid and cur_pid != my_pid:
                         if any(ch in fl[1:] for ch in ("w", "u")):
                             return True
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
         is_default_home = canonical_path(codex_home) == canonical_path(Path.home() / ".codex")
@@ -1884,7 +1884,7 @@ class CodexAdapter:
                     ca = f"{parts[1]} {parts[2] if len(parts) > 2 else ''}"
                     if "codex-app-server" in ca and (str(codex_home) in ca or is_default_home):
                         return True
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
         probe: sqlite3.Connection | None = None
