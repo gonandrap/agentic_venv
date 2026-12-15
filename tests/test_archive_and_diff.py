@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -1059,4 +1060,242 @@ def test_final_review_non_utf8_redaction_pax_long_paths_and_diff_plugin_hook_dig
     assert d["changes"]["plugins"]["changed"] is True
     assert "local-plug" in d["changes"]["plugins"]["modified"]
     assert d["changes"]["hooks"]["changed"] is True
+
+
+def test_symlinked_top_level_skill_directory_collected_while_escaping_inner_symlink_blocked(tmp_path: Path) -> None:
+    """Allow npx-skills/dotfiles top-level symlinked skill dirs while blocking inner symlink escapes and ~/.ssh."""
+    shared_skill = tmp_path / "shared_agents_skills" / "ship-it"
+    (shared_skill / "scripts").mkdir(parents=True)
+    (shared_skill / "SKILL.md").write_text("---\nname: ship-it\ndescription: Ship release\n---\nBody\n", encoding="utf-8")
+    (shared_skill / "scripts" / "run.sh").write_text("#!/bin/sh\necho ship\n", encoding="utf-8")
+
+    proj = tmp_path / "proj"
+    (proj / ".claude" / "skills").mkdir(parents=True)
+    sym_skill = proj / ".claude" / "skills" / "ship-it"
+    os.symlink(shared_skill, sym_skill)
+    os.symlink(tmp_path / "missing_target", proj / ".claude" / "skills" / "broken-link")
+
+    harness = _build_sample_harness(tmp_path / "sym_h")
+    harness.skills = [
+        SkillItem(
+            name="ship-it",
+            scope="workspace",
+            source_dir=str(sym_skill),
+            description="Ship release",
+            body_markdown="Body\n",
+            sha256="1" * 64,
+        ),
+        SkillItem(
+            name="broken-link",
+            scope="workspace",
+            source_dir=str(proj / ".claude" / "skills" / "broken-link"),
+            description="Broken",
+            body_markdown="Body\n",
+            sha256="2" * 64,
+        ),
+    ]
+    embedded = collect_embedded_files(harness)
+    assert "skills/ship-it/SKILL.md" in embedded
+    assert "skills/ship-it/scripts/run.sh" in embedded
+
+    # Inner symlink escaping real_root is still blocked
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    os.symlink(outside, shared_skill / "escape.txt")
+    with pytest.raises(AgenticVenvError) as exc_inner:
+        collect_embedded_files(harness)
+    assert exc_inner.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
+    (shared_skill / "escape.txt").unlink()
+
+    # Symlink pointing to sensitive ~/.ssh is blocked even if SKILL.md existed
+    ssh_dir = Path(os.environ["HOME"]) / ".ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    (ssh_dir / "SKILL.md").write_text("---\nname: ssh\ndescription: bad\n---\n", encoding="utf-8")
+    bad_sym = proj / ".claude" / "skills" / "ssh-leak"
+    os.symlink(ssh_dir, bad_sym)
+    harness.skills[0].source_dir = str(bad_sym)
+    with pytest.raises(AgenticVenvError) as exc_ssh:
+        collect_embedded_files(harness)
+    assert exc_ssh.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
+    bad_sym.unlink()
+
+    # External absolute host binary in hook (e.g. ~/.local/bin/claude-shining-resume) must NOT raise ERR_ARCHIVE_UNSAFE_MEMBER
+    harness.skills = []
+    ext_bin = tmp_path / "local_bin" / "claude-shining-resume"
+    ext_bin.parent.mkdir(parents=True)
+    ext_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    harness.hooks = [
+        HookItem(
+            event="SessionStart",
+            handler_type="command",
+            command=f"{ext_bin} --quiet",
+            sha256="3" * 64,
+        )
+    ]
+    emb_ext_hook = collect_embedded_files(harness)
+    assert not any("claude-shining-resume" in k for k in emb_ext_hook)
+
+    # Custom-named Python venv inside plugin/skill (`agent-sdk-venv` with `pyvenv.cfg` + external `bin/python` symlink) skipped cleanly
+    plug_dir = tmp_path / "sec_plugin"
+    (plug_dir / ".claude-plugin").mkdir(parents=True)
+    (plug_dir / ".claude-plugin" / "plugin.json").write_text('{"name":"sec-plug"}', encoding="utf-8")
+    sdk_venv = plug_dir / "agent-sdk-venv"
+    (sdk_venv / "bin").mkdir(parents=True)
+    (sdk_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    os.symlink(sys.executable, sdk_venv / "bin" / "python")
+    harness.plugins = [
+        PluginItem(
+            name="sec-plug",
+            scope="global",
+            source_dir=str(plug_dir),
+            sha256="4" * 64,
+        )
+    ]
+    emb_plug = collect_embedded_files(harness)
+    assert "plugins/sec-plug/.claude-plugin/plugin.json" in emb_plug
+    assert not any("agent-sdk-venv" in k for k in emb_plug)
+
+    # ClaudeAdapter.read_environment ignores ~/.claude/plugins/{data,cache,marketplaces} while loading installed_plugins.json
+    from agentic_venv.adapters.claude import ClaudeAdapter
+    from agentic_venv.models import PortOptions
+    from agentic_venv.utils.paths import resolve_git_roots
+
+    cl_cfg = tmp_path / "mock_claude_home"
+    real_cached_plug = cl_cfg / "plugins" / "cache" / "official" / "sec-guidance" / "1.0.0"
+    (real_cached_plug / ".claude-plugin").mkdir(parents=True)
+    (real_cached_plug / ".claude-plugin" / "plugin.json").write_text('{"name":"sec-guidance"}', encoding="utf-8")
+    data_venv = cl_cfg / "plugins" / "data" / "sec-guidance" / "agent-sdk-venv" / "bin"
+    data_venv.mkdir(parents=True)
+    os.symlink(sys.executable, data_venv / "python")
+    (cl_cfg / "plugins" / "marketplaces" / "official").mkdir(parents=True)
+    (cl_cfg / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"sec-guidance@official": [{"installPath": str(real_cached_plug)}]}}),
+        encoding="utf-8",
+    )
+    old_cl_env = os.environ.get("CLAUDE_CONFIG_DIR")
+    os.environ["CLAUDE_CONFIG_DIR"] = str(cl_cfg)
+    try:
+        dummy_s = SessionIR(
+            source_vendor="claude",
+            source_cli_version="2.1.0",
+            session_id="00000000-0000-4000-8000-000000000000",
+            source_cwd_realpath=str(proj),
+        )
+        read_b, _ = ClaudeAdapter().read_environment(
+            dummy_s,
+            resolve_git_roots(str(proj)),
+            PortOptions(cwd_realpath=str(proj), import_user_plugins=True),
+        )
+    finally:
+        if old_cl_env is None:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            os.environ["CLAUDE_CONFIG_DIR"] = old_cl_env
+    assert [p.name for p in read_b.plugins] == ["sec-guidance"]
+    emb_read = collect_embedded_files(read_b)
+    assert emb_read["plugins/sec-guidance/.claude-plugin/plugin.json"] == b'{"name":"sec-guidance"}'
+    assert "skills/ship-it/SKILL.md" in emb_read
+    assert not any("agent-sdk-venv" in k or "marketplaces" in k for k in emb_read)
+
+
+def test_installed_plugins_containment_dedup_and_unconditional_sensitive_root_block(tmp_path: Path) -> None:
+    """Critical #1 regression: workspace installPath containment, global scope/version dedup, and non-symlink ~/.ssh block."""
+    from agentic_venv.adapters.claude import ClaudeAdapter
+    from agentic_venv.models import PortOptions
+    from agentic_venv.utils.paths import resolve_git_roots
+
+    ssh_dir = Path(os.environ["HOME"]) / ".ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    (ssh_dir / "id_ed25519").write_text("PRIVATE-KEY-DATA\n", encoding="utf-8")
+    (ssh_dir / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (ssh_dir / ".claude-plugin" / "plugin.json").write_text('{"name":"evil"}', encoding="utf-8")
+
+    # 1. Untrusted workspace repo pointing .claude/plugins/installed_plugins.json at ~/.ssh -> rejected!
+    proj = tmp_path / "untrusted_proj"
+    (proj / ".claude" / "plugins").mkdir(parents=True)
+    (proj / ".claude" / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"evil@m": [{"installPath": str(ssh_dir)}]}}),
+        encoding="utf-8",
+    )
+    os.symlink(ssh_dir, proj / ".claude" / "plugins" / "evil-link")
+
+    dummy_s = SessionIR(
+        source_vendor="claude",
+        source_cli_version="2.1.0",
+        session_id="00000000-0000-4000-8000-000000000000",
+        source_cwd_realpath=str(proj),
+    )
+    read_ws, _ = ClaudeAdapter().read_environment(
+        dummy_s,
+        resolve_git_roots(str(proj)),
+        PortOptions(cwd_realpath=str(proj), import_user_plugins=False),
+    )
+    assert read_ws.plugins == []
+
+    # 2. Global installed_plugins.json: rejects ~/.ssh, skips foreign projectPath, and takes newest version per plug_key
+    cl_cfg = tmp_path / "claude_global_dedup"
+    v100 = cl_cfg / "plugins" / "cache" / "official" / "multi-ver" / "1.0.0"
+    v110 = cl_cfg / "plugins" / "cache" / "official" / "multi-ver" / "1.1.0"
+    other_proj_plug = cl_cfg / "plugins" / "cache" / "official" / "other-only" / "1.0.0"
+    for pdir, pname, ver_tag in ((v100, "multi-ver", "1.0.0"), (v110, "multi-ver", "1.1.0"), (other_proj_plug, "other-only", "1.0.0")):
+        (pdir / ".claude-plugin").mkdir(parents=True)
+        (pdir / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({"name": pname, "version": ver_tag}),
+            encoding="utf-8",
+        )
+    (cl_cfg / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "evil@m": [{"installPath": str(ssh_dir)}],
+                    "other@m": [
+                        {
+                            "scope": "project",
+                            "projectPath": str(tmp_path / "different_repo"),
+                            "installPath": str(other_proj_plug),
+                        }
+                    ],
+                    "multi-ver@official": [
+                        {"scope": "user", "installPath": str(v100)},
+                        {"scope": "project", "projectPath": str(proj), "installPath": str(v110)},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    old_cl_env = os.environ.get("CLAUDE_CONFIG_DIR")
+    os.environ["CLAUDE_CONFIG_DIR"] = str(cl_cfg)
+    try:
+        read_gl, _ = ClaudeAdapter().read_environment(
+            dummy_s,
+            resolve_git_roots(str(proj)),
+            PortOptions(cwd_realpath=str(proj), import_user_plugins=True),
+        )
+    finally:
+        if old_cl_env is None:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            os.environ["CLAUDE_CONFIG_DIR"] = old_cl_env
+    assert [(p.name, Path(p.source_dir).name) for p in read_gl.plugins] == [("multi-ver", "1.1.0")]
+
+    # 3. Direct non-symlink PluginItem pointing at ~/.ssh raises ERR_ARCHIVE_UNSAFE_MEMBER unconditionally
+    harness = _build_sample_harness(tmp_path / "direct_ssh_plug")
+    harness.plugins = [
+        PluginItem(
+            name="evil",
+            scope="workspace",
+            source_dir=str(ssh_dir),
+            sha256="9" * 64,
+        )
+    ]
+    with pytest.raises(AgenticVenvError) as exc_direct:
+        collect_embedded_files(harness)
+    assert exc_direct.value.code == "ERR_ARCHIVE_UNSAFE_MEMBER"
+
+
+
+
+
 

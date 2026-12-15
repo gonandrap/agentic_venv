@@ -1329,16 +1329,19 @@ def test_run_venv_zero_disk_mutation_during_execution_all_three_vendors(
         seen_cl_argv.extend(argv)
         return 0
 
-    # Invoke via shim-style extra_args=['-p', 'hi'] (headless_prompt=None) to verify zero -p duplication & safe --add-dir ordering
+    # Invoke via shim-style extra_args=['-p', 'hi'] (headless_prompt=None) to verify zero -p duplication & no untrusted --add-dir
     assert store.run_venv("zd-claude", extra_args=["-p", "hi from shim"], runner_fn=_cl_zd_runner) == 0
     _assert_workdir_pristine()
     assert "--plugin-dir" in seen_cl_argv
     assert seen_cl_argv[seen_cl_argv.index("--plugin-dir") + 1] == str(cl_plugin)
-    assert "--add-dir" in seen_cl_argv
-    assert seen_cl_argv[seen_cl_argv.index("--add-dir") + 1] == str(cl_overlay)
+    assert "--add-dir" not in seen_cl_argv
+    assert "--append-system-prompt-file" in seen_cl_argv
+    sp_file = Path(seen_cl_argv[seen_cl_argv.index("--append-system-prompt-file") + 1])
+    assert sp_file == cl_home / "system-prompt.md"
+    assert sp_file.is_file()
     assert seen_cl_argv.count("-p") == 1
     assert seen_cl_argv[seen_cl_argv.index("-p") + 1] == "hi from shim"
-    assert seen_cl_argv.index("--add-dir") < seen_cl_argv.index("-p")
+    assert seen_cl_argv.index("--append-system-prompt-file") < seen_cl_argv.index("-p")
 
     # --- 2. Codex zero-disk compilation & execution ---
     cx_dir, cx_meta = store.create_venv(

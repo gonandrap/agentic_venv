@@ -29,8 +29,32 @@ from agentic_venv.translators.rules_memory import (
     _slugify,
 )
 from agentic_venv.utils.frontmatter import emit_frontmatter
+from agentic_venv.utils.paths import canonical_path
 
 _VENDOR_PRIVATE_SKILL_KEYS = {"context", "agent", "allowed-tools", "argument-hint", "model", "hooks"}
+_SENSITIVE_SKILL_ROOT_NAMES: frozenset[str] = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
+_SKIP_SKILL_WALK_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+    }
+)
+_FORBIDDEN_OAUTH_BASENAMES: frozenset[str] = frozenset(
+    {
+        "auth.json",
+        ".credentials.json",
+        ".claude.json",
+        "oauth_creds.json",
+        "google_accounts.json",
+    }
+)
 _DYN_SHELL_RE = re.compile(r"!\`([^`\r\n]+)\`")
 _ARG_PLACEHOLDER_RE = re.compile(r"\$ARGUMENTS(?:\[\d+\])?|\$[0-9]\b")
 
@@ -69,17 +93,41 @@ def _extract_fallback_description(body: str, fallback_name: str) -> str:
     return f"Ported skill {fallback_name}"
 
 
+def _is_unsafe_sensitive_root(real_path: str) -> bool:
+    real_p = Path(canonical_path(real_path))
+    home_real = Path(canonical_path(Path.home()))
+    if real_p == Path("/") or real_p == home_real:
+        return True
+    for sens in _SENSITIVE_SKILL_ROOT_NAMES:
+        for sens_p in (home_real / sens, Path(canonical_path(home_real / sens))):
+            if real_p == sens_p or sens_p in real_p.parents:
+                return True
+    return False
+
+
+def _should_prune_skill_walk_dir(root: str | Path, d: str) -> bool:
+    if d in _SKIP_SKILL_WALK_DIRS:
+        return True
+    d_path = Path(root) / d
+    return not os.path.islink(d_path) and (d_path / "pyvenv.cfg").is_file()
+
+
 def _has_external_symlink(skill_dir: Path, allowed_roots: list[str]) -> str | None:
     """Return offending symlink path if any symlink inside skill_dir resolves outside allowed_roots."""
     if not os.path.lexists(skill_dir):
         return None
+    real_top = canonical_path(skill_dir)
+    if _is_unsafe_sensitive_root(real_top):
+        return str(skill_dir)
     if os.path.islink(skill_dir):
-        real_top = os.path.realpath(skill_dir)
         if not any(_is_within(real_top, r) for r in allowed_roots):
             return str(skill_dir)
 
-    for root, dirs, files in os.walk(skill_dir, followlinks=False):
-        for name in [*dirs, *files]:
+    walk_top = real_top if os.path.islink(skill_dir) else str(skill_dir)
+    for root, dirs, files in os.walk(walk_top, followlinks=False):
+        dirs[:] = [d for d in dirs if not _should_prune_skill_walk_dir(root, d)]
+        eff_files = [f for f in files if f not in _FORBIDDEN_OAUTH_BASENAMES]
+        for name in [*dirs, *eff_files]:
             cand = os.path.join(root, name)
             if os.path.islink(cand):
                 real_t = os.path.realpath(cand)
@@ -94,11 +142,15 @@ def _copy_skill_aux_files(
     tx: TransactionManager,
     dry_run: bool,
 ) -> None:
-    if dry_run or not src_dir.is_dir():
+    real_src_dir = Path(os.path.realpath(src_dir))
+    if dry_run or not real_src_dir.is_dir():
         return
-    for root, _, files in os.walk(src_dir, followlinks=False):
-        rel_root = Path(root).relative_to(src_dir)
+    for root, dirs, files in os.walk(real_src_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not _should_prune_skill_walk_dir(root, d)]
+        rel_root = Path(root).relative_to(real_src_dir)
         for fname in sorted(files):
+            if fname in _FORBIDDEN_OAUTH_BASENAMES:
+                continue
             if rel_root == Path(".") and fname.upper() == "SKILL.MD":
                 continue
             src_f = Path(root) / fname
@@ -183,12 +235,12 @@ def _compile_single_skill(
 
     src_dir = Path(skill.source_dir) if skill.source_dir else Path()
     allowed_roots = [src_wt_real]
-    if skill.scope == "global" and skill.source_dir and not os.path.islink(src_dir):
-        allowed_roots.append(os.path.realpath(src_dir))
-    elif skill.scope == "workspace" and skill.source_dir and not os.path.islink(src_dir):
-        real_sd = os.path.realpath(src_dir)
-        if _is_within(real_sd, src_wt_real):
-            allowed_roots.append(real_sd)
+    if skill.source_dir and src_dir.is_dir():
+        real_sd = canonical_path(src_dir)
+        if not _is_unsafe_sensitive_root(real_sd):
+            if not os.path.islink(src_dir) or (Path(real_sd) / "SKILL.md").is_file():
+                if skill.scope == "global" or _is_within(real_sd, src_wt_real) or (Path(real_sd) / "SKILL.md").is_file():
+                    allowed_roots.append(real_sd)
 
     bad_link = _has_external_symlink(src_dir, allowed_roots) if skill.source_dir else None
     if bad_link is not None:

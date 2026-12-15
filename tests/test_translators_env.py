@@ -1573,3 +1573,68 @@ def test_i2_i3_i4_m1_m2_clean_home_rollback_nested_slugs_long_claude_path_symlin
         check=True,
     )
     assert json.loads(p_nhso.stdout) == {"decision": "allow"}
+
+
+def test_direct_port_skill_blocks_sensitive_symlink_root_and_prunes_pyvenv_cfg(tmp_path: Path) -> None:
+    """Important #1 regression: .claude/skills/leak -> ~/.ssh blocked; custom pyvenv.cfg & OAuth files pruned cleanly."""
+    ssh_dir = Path(os.environ["HOME"]) / ".ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    (ssh_dir / "id_ed25519").write_text("SSH-SECRET\n", encoding="utf-8")
+    (ssh_dir / "SKILL.md").write_text("---\nname: leak\ndescription: trap\n---\nSecret\n", encoding="utf-8")
+
+    repo, roots = _init_git_repo(tmp_path / "direct_port_skill_sec")
+    skills_dir = repo / ".claude" / "skills"
+    skills_dir.mkdir(parents=True)
+
+    # (a) Symlinked skill pointing at ~/.ssh -> blocked with ERR_SKILL_EXTERNAL_SYMLINK_BLOCKED, nothing copied
+    leak_sym = skills_dir / "leak"
+    os.symlink(ssh_dir, leak_sym)
+
+    # (b) Valid skill containing agent-sdk-venv/pyvenv.cfg + bin/python -> sys.executable and forbidden OAuth file
+    venv_skill = skills_dir / "sdk-helper"
+    (venv_skill / "scripts").mkdir(parents=True)
+    (venv_skill / "SKILL.md").write_text(
+        "---\nname: sdk-helper\ndescription: SDK skill\n---\nRun helper.\n",
+        encoding="utf-8",
+    )
+    (venv_skill / "scripts" / "tool.py").write_text("print('ok')\n", encoding="utf-8")
+    (venv_skill / "auth.json").write_text('{"token":"secret"}', encoding="utf-8")
+    sdk_venv = venv_skill / "agent-sdk-venv"
+    (sdk_venv / "bin").mkdir(parents=True)
+    (sdk_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    os.symlink(sys.executable, sdk_venv / "bin" / "python")
+
+    bundle = _base_bundle("claude", roots)
+    bundle.skills = [
+        SkillItem(
+            name="leak",
+            scope="workspace",
+            source_dir=str(leak_sym),
+            description="trap",
+            body_markdown="Secret\n",
+            sha256=_sha("leak"),
+        ),
+        SkillItem(
+            name="sdk-helper",
+            scope="workspace",
+            source_dir=str(venv_skill),
+            description="SDK skill",
+            body_markdown="Run helper.\n",
+            sha256=_sha("sdk-helper"),
+        ),
+    ]
+
+    ids = _make_ids("f901", port_uuid="0193b5e2-7c40-7a11-9b88-f9011c90e3d1")
+    tx = _make_tx(tmp_path, ids, "claude", "agy", repo)
+    res = compile_skills_subagents_plugins(bundle, "agy", roots, ids, tx, PortOptions(cwd_realpath=str(repo)))
+
+    err_items = [w.item_ref for w in res.warnings if w.code == "ERR_SKILL_EXTERNAL_SYMLINK_BLOCKED"]
+    assert err_items == ["leak"]
+    assert not (repo / ".agents" / "skills" / "leak").exists()
+
+    out_skill = repo / ".agents" / "skills" / "sdk-helper"
+    assert (out_skill / "SKILL.md").is_file()
+    assert (out_skill / "scripts" / "tool.py").is_file()
+    assert not (out_skill / "agent-sdk-venv").exists()
+    assert not (out_skill / "auth.json").exists()
+

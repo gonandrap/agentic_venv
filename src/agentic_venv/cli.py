@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import Any, Literal, NoReturn, cast
 
-from agentic_venv import __version__
+from agentic_venv import __version__, updater
 from agentic_venv.adapters.claude import _parse_hooks_from_doc, _parse_mcp_servers_from_doc
 from agentic_venv.archive import collect_embedded_files, read_avenv_archive, write_avenv_archive
 from agentic_venv.diff import diff_snapshots, format_diff_report
@@ -83,6 +83,7 @@ _SUBCOMMANDS = frozenset(
         "unpromote",
         "rollback",
         "adopt",
+        "update",
         "port",
         "history",
     }
@@ -352,6 +353,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--all", "--all-workspaces", dest="include_all", action="store_true")
     p_hist.add_argument("--limit", type=int, default=25)
     p_hist.add_argument("--json", dest="json_output", action="store_true")
+
+    # 16. `update`
+    p_update = subparsers.add_parser("update", help="Check for newer agentic-venv releases or upgrade in place.")
+    p_update.add_argument("--check", action="store_true", help="Check whether a newer release is available without installing.")
+    p_update.add_argument("--tag", dest="tag", default=None, help="Install a specific release version or tag (e.g. 0.3.0 or agentic-venv-0.3.0).")
+    p_update.add_argument("--bin-dir", dest="bin_dir", default=None, help="Target executable directory for install.sh.")
+    p_update.add_argument("-y", "--yes", dest="yes", action="store_true", help="Skip interactive confirmation prompt.")
+    p_update.add_argument("--force", action="store_true", help="Force update even on editable installs or when already on target version.")
+    p_update.add_argument("--json", dest="json_output", action="store_true")
 
     return parser
 
@@ -882,6 +892,134 @@ def _handle_adopt(ns: argparse.Namespace, store: VenvStore) -> int:
     return int(ExitCode.SUCCESS)
 
 
+def _handle_update(ns: argparse.Namespace) -> int:
+    cur_sv = updater.parse_semver(__version__)
+    if ns.check:
+        if ns.tag is not None:
+            raise AgenticVenvError(
+                "ERR_INVALID_ARGUMENTS",
+                "Cannot combine --check with --tag.",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+        raw_latest = updater.fetch_latest_remote_version(timeout_sec=5.0)
+        latest_sv = updater.parse_semver(raw_latest) if raw_latest is not None else None
+        if latest_sv is None:
+            raise AgenticVenvError(
+                "ERR_UPDATE_CHECK_FAILED",
+                "Could not determine latest agentic-venv release version from remote.",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+        latest_ver = f"{latest_sv[0]}.{latest_sv[1]}.{latest_sv[2]}"
+        updater.record_checked_version(latest_ver)
+        update_available = cur_sv is not None and latest_sv > cur_sv
+        if ns.json_output:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "current_version": __version__,
+                        "latest_version": latest_ver,
+                        "update_available": update_available,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif update_available:
+            sys.stdout.write(
+                f"Update available: {__version__} -> {latest_ver} (run 'agentic-venv update' to install).\n"
+            )
+        else:
+            sys.stdout.write(f"agentic-venv {__version__} is up to date (latest: {latest_ver}).\n")
+        return int(ExitCode.SUCCESS)
+
+    if ns.tag is not None:
+        tag_sv = updater.parse_semver(ns.tag)
+        if tag_sv is None:
+            raise AgenticVenvError(
+                "ERR_INVALID_ARGUMENTS",
+                f"Invalid --tag '{ns.tag}' (expected X.Y.Z or agentic-venv-X.Y.Z).",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+        target_ver = f"{tag_sv[0]}.{tag_sv[1]}.{tag_sv[2]}"
+        already_current = cur_sv == tag_sv
+    else:
+        raw_latest = updater.fetch_latest_remote_version(timeout_sec=5.0)
+        latest_sv = updater.parse_semver(raw_latest) if raw_latest is not None else None
+        if latest_sv is None:
+            raise AgenticVenvError(
+                "ERR_UPDATE_CHECK_FAILED",
+                "Could not determine latest agentic-venv release version from remote.",
+                ExitCode.PREFLIGHT_BLOCKED,
+            )
+        target_ver = f"{latest_sv[0]}.{latest_sv[1]}.{latest_sv[2]}"
+        updater.record_checked_version(target_ver)
+        already_current = cur_sv is not None and latest_sv <= cur_sv
+
+    if already_current and not ns.force:
+        if ns.json_output:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "exit_code": 0,
+                        "updated": False,
+                        "current_version": __version__,
+                        "latest_version": target_ver,
+                        "target_version": target_ver,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            sys.stdout.write(f"agentic-venv {__version__} is already up to date (latest: {target_ver}).\n")
+        return int(ExitCode.SUCCESS)
+
+    if updater.is_editable_install() and not ns.force and os.environ.get("AGENTIC_VENV_FORCE_SELF_UPDATE") != "1":
+        raise AgenticVenvError(
+            "ERR_EDITABLE_INSTALL",
+            "Current agentic-venv is an editable development checkout; pull git changes directly or pass --force.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+
+    if not ns.yes and not ns.json_output and sys.stdin.isatty() and sys.stderr.isatty():
+        sys.stderr.write(f"Update agentic-venv {__version__} -> {target_ver}? [Y/n]: ")
+        sys.stderr.flush()
+        ans = sys.stdin.readline()
+        if ans == "" or ans.strip().lower() not in ("", "y", "yes"):
+            if ans != "":
+                updater.record_declined_update(target_ver)
+            raise AgenticVenvError("ERR_USER_DECLINED", "Update declined by user.", ExitCode.PREFLIGHT_BLOCKED)
+
+    rc = updater.perform_self_update(
+        target_version=target_ver,
+        bin_dir=Path(ns.bin_dir).expanduser() if ns.bin_dir else None,
+        force_editable=bool(ns.force),
+    )
+    if rc != 0:
+        raise AgenticVenvError(
+            "ERR_UPDATE_FAILED",
+            f"Self-update installer exited with status {rc} while installing {target_ver}.",
+            ExitCode.INTERNAL_ERROR,
+        )
+
+    if ns.json_output:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "exit_code": 0,
+                    "updated": True,
+                    "current_version": __version__,
+                    "target_version": target_ver,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    else:
+        sys.stdout.write(f"Updated agentic-venv {__version__} -> {target_ver}.\n")
+    return int(ExitCode.SUCCESS)
+
+
 _RUN_VALUE_FLAGS = frozenset(
     {
         "--from",
@@ -942,6 +1080,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if raw_args and raw_args[0] == "_shim-exec":
             return shim_cli_entry(raw_args)
+
+        updater.maybe_prompt_auto_update(raw_args)
 
         if not raw_args or (raw_args[0] not in _SUBCOMMANDS and raw_args[0] not in _PASSTHROUGH_TOP_FLAGS):
             args_list = ["port", *raw_args]
@@ -1451,6 +1591,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if sub == "adopt":
             return _handle_adopt(ns, VenvStore())
+
+        if sub == "update":
+            return _handle_update(ns)
 
         orch = Orchestrator()
         if sub == "history":

@@ -1584,14 +1584,110 @@ class ClaudeAdapter:
                     )
                 )
 
+        enabled_plugins_cfg: dict[str, bool] = {}
+        for ep_cand in (
+            claude_dir / "settings.json",
+            wt / ".claude" / "settings.json",
+            wt / ".claude" / "settings.local.json",
+        ):
+            if ep_cand.is_file():
+                try:
+                    ep_doc = json.loads(ep_cand.read_text(encoding="utf-8"))
+                    if isinstance(ep_doc, dict) and isinstance(ep_doc.get("enabledPlugins"), dict):
+                        for pk, pv in ep_doc["enabledPlugins"].items():
+                            if isinstance(pv, bool):
+                                enabled_plugins_cfg[str(pk)] = pv
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+        _CLAUDE_INTERNAL_PLUGIN_CONTAINERS = {"cache", "data", "marketplaces", "repos", "logs", "tmp"}
+        _SENSITIVE_PLUGIN_ROOT_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
+        wt_real = Path(canonical_path(wt))
+
+        def _is_unsafe_plugin_root(real_p: Path) -> bool:
+            home_real = Path(canonical_path(Path.home()))
+            if real_p == Path("/") or real_p == home_real:
+                return True
+            for sens in _SENSITIVE_PLUGIN_ROOT_NAMES:
+                for sens_p in (home_real / sens, Path(canonical_path(home_real / sens))):
+                    if real_p == sens_p or sens_p in real_p.parents:
+                        return True
+            return False
+
+        def _looks_like_claude_plugin_dir(cand_d: Path) -> bool:
+            has_manifest = (cand_d / ".claude-plugin" / "plugin.json").is_file() or (cand_d / "plugin.json").is_file()
+            if has_manifest:
+                return True
+            if cand_d.name in _CLAUDE_INTERNAL_PLUGIN_CONTAINERS or cand_d.name.startswith("."):
+                return False
+            return any(
+                (
+                    (cand_d / "skills").is_dir(),
+                    (cand_d / "commands").is_dir(),
+                    (cand_d / "agents").is_dir(),
+                    (cand_d / "hooks" / "hooks.json").is_file(),
+                    (cand_d / "hooks.json").is_file(),
+                    (cand_d / ".mcp.json").is_file(),
+                    (cand_d / "mcp.json").is_file(),
+                    (cand_d / "CLAUDE.md").is_file(),
+                )
+            )
+
+        def _accept_plugin_dir(cand_d: Path, scope_kind: str) -> bool:
+            if not cand_d.is_dir() or not _looks_like_claude_plugin_dir(cand_d):
+                return False
+            cand_real = Path(canonical_path(cand_d))
+            if _is_unsafe_plugin_root(cand_real):
+                return False
+            if scope_kind == "workspace":
+                return cand_real == wt_real or wt_real in cand_real.parents
+            return True
+
         plugins: list[PluginItem] = []
         plug_roots: list[tuple[Path, str]] = [(wt / ".claude" / "plugins", "workspace")]
         if opts.import_user_plugins:
             plug_roots.append((claude_dir / "plugins", "global"))
+        seen_plug_realpaths: set[str] = set()
+        seen_plug_names: set[tuple[str, str]] = set()
         for pr_dir, p_sc in plug_roots:
             if not pr_dir.is_dir():
                 continue
-            for pd in sorted(d for d in pr_dir.iterdir() if d.is_dir()):
+            cand_plug_dirs: list[Path] = []
+            inst_manifest = pr_dir / "installed_plugins.json"
+            if inst_manifest.is_file():
+                try:
+                    inst_doc = json.loads(inst_manifest.read_text(encoding="utf-8"))
+                    raw_plugs = inst_doc.get("plugins") if isinstance(inst_doc, dict) else None
+                    if isinstance(raw_plugs, dict):
+                        for plug_key, entries in sorted(raw_plugs.items()):
+                            if enabled_plugins_cfg.get(str(plug_key)) is False:
+                                continue
+                            entry_list = entries if isinstance(entries, list) else ([entries] if isinstance(entries, dict) else [])
+                            valid_for_key: list[Path] = []
+                            for ent in entry_list:
+                                if not isinstance(ent, dict) or not isinstance(ent.get("installPath"), str):
+                                    continue
+                                if p_sc == "global" and ent.get("scope") in ("project", "local") and "projectPath" in ent:
+                                    proj_raw = ent.get("projectPath")
+                                    if not isinstance(proj_raw, str) or not proj_raw.strip():
+                                        continue
+                                    if canonical_path(Path(proj_raw.strip()).expanduser()) != str(wt_real):
+                                        continue
+                                ip = Path(ent["installPath"]).expanduser()
+                                if _accept_plugin_dir(ip, p_sc):
+                                    valid_for_key.append(ip)
+                            if valid_for_key:
+                                cand_plug_dirs.append(valid_for_key[-1])
+                except (OSError, json.JSONDecodeError):
+                    pass
+            for d in sorted(x for x in pr_dir.iterdir() if x.is_dir()):
+                if _accept_plugin_dir(d, p_sc):
+                    cand_plug_dirs.append(d)
+
+            for pd in cand_plug_dirs:
+                pd_real = canonical_path(pd)
+                if pd_real in seen_plug_realpaths:
+                    continue
                 manifest_p = pd / ".claude-plugin" / "plugin.json"
                 if not manifest_p.is_file():
                     manifest_p = pd / "plugin.json"
@@ -1603,6 +1699,10 @@ class ClaudeAdapter:
                             p_name = pdoc["name"].strip()
                     except (OSError, json.JSONDecodeError):
                         pass
+                if (p_sc, p_name) in seen_plug_names:
+                    continue
+                seen_plug_realpaths.add(pd_real)
+                seen_plug_names.add((p_sc, p_name))
                 p_skills = _collect_skills(pd / "skills", pd / "commands", p_sc)
                 p_hooks: list[HookItem] = []
                 for hp in (pd / "hooks" / "hooks.json", pd / "hooks.json"):

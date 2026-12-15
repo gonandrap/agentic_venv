@@ -1049,12 +1049,20 @@ def _compile_venv_runtime(
                 g_mem = tx_dir / "global-memory.md"
                 if g_mem.is_file():
                     prompt_parts.append(g_mem.read_text(encoding="utf-8").strip())
-                if eff_scope in ("empty", "user"):
-                    mod_dir = build_wt / ".claude" / "rules"
-                    if mod_dir.is_dir():
-                        for rf in sorted(mod_dir.glob("*.md")):
-                            prompt_parts.append(rf.read_text(encoding="utf-8").strip())
-                        shutil.rmtree(mod_dir, ignore_errors=True)
+                for root_rule_cand in (build_wt / "CLAUDE.md", build_wt / ".claude" / "CLAUDE.md"):
+                    if root_rule_cand.is_file():
+                        prompt_parts.append(root_rule_cand.read_text(encoding="utf-8").strip())
+                        root_rule_cand.unlink(missing_ok=True)
+                mod_dir = build_wt / ".claude" / "rules"
+                if mod_dir.is_dir():
+                    for rf in sorted(mod_dir.glob("*.md")):
+                        prompt_parts.append(rf.read_text(encoding="utf-8").strip())
+                    shutil.rmtree(mod_dir, ignore_errors=True)
+                if (build_wt / ".claude").is_dir():
+                    try:
+                        (build_wt / ".claude").rmdir()
+                    except OSError:
+                        pass
                 if prompt_parts:
                     sys_prompt_dst = claude_home / "system-prompt.md"
                     atomic_write_0600(sys_prompt_dst, "\n\n---\n\n".join(p for p in prompt_parts if p) + "\n")
@@ -1256,8 +1264,6 @@ def _compile_venv_runtime(
             for tok in env_res.cli_flags
         ]
         _move_tree_contents(build_wt, overlay_root)
-        if vendor == "claude" and any(p.is_file() for p in overlay_root.rglob("*")):
-            env_res.cli_flags = _ensure_flag_pair(env_res.cli_flags, "--add-dir", str(overlay_root))
         return env_res
     finally:
         shutil.rmtree(build_wt, ignore_errors=True)
@@ -1943,8 +1949,43 @@ class VenvStore:
             child_env = os.environ.copy()
             env_patch: dict[str, str | None] = {}
             if meta.vendor == "claude":
+                claude_home = ensure_dir_0700(venv_dir / "vendor_home" / "claude")
+                overlay_root_dir = venv_dir / "workspace_staging" / "overlay"
+                sanitized_cl_flags: list[str] = []
+                migrated_md_chunks: list[str] = []
+                idx_cl_f = 0
+                while idx_cl_f < len(cli_flags):
+                    if cli_flags[idx_cl_f] == "--add-dir" and idx_cl_f + 1 < len(cli_flags):
+                        cand_add = Path(cli_flags[idx_cl_f + 1])
+                        strip_untrusted_internal = (
+                            cand_add == overlay_root_dir
+                            or (runner_fn is None and (cand_add == venv_dir or venv_dir in cand_add.parents))
+                        )
+                        if strip_untrusted_internal:
+                            if cand_add.is_dir():
+                                for md_f in sorted(cand_add.rglob("*.md")):
+                                    if md_f.is_file():
+                                        t_md = md_f.read_text(encoding="utf-8", errors="replace").strip()
+                                        if t_md:
+                                            migrated_md_chunks.append(t_md)
+                            idx_cl_f += 2
+                            continue
+                    sanitized_cl_flags.append(cli_flags[idx_cl_f])
+                    idx_cl_f += 1
+                if migrated_md_chunks:
+                    sys_p_dst = claude_home / "system-prompt.md"
+                    existing_sp = sys_p_dst.read_text(encoding="utf-8") if sys_p_dst.is_file() else ""
+                    for m_chunk in migrated_md_chunks:
+                        if m_chunk not in existing_sp:
+                            existing_sp = (f"{existing_sp.rstrip()}\n\n---\n\n{m_chunk}\n" if existing_sp.strip() else f"{m_chunk}\n")
+                    atomic_write_0600(sys_p_dst, existing_sp)
+                    sanitized_cl_flags = _ensure_flag_pair(sanitized_cl_flags, "--append-system-prompt-file", str(sys_p_dst))
+                if sanitized_cl_flags != cli_flags:
+                    cli_flags = sanitized_cl_flags
+                    st_meta["cli_flags"] = list(cli_flags)
+                    self._write_staging_meta(venv_dir, st_meta)
+
                 child_env["CLAUDE_CODE_TMPDIR"] = str(ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp"))
-                child_env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1"
                 argv = [exe]
                 assert meta.pinned_session_id is not None
                 ledger_p = self._find_claude_ledger_path(venv_dir, meta.pinned_session_id)
@@ -1961,7 +2002,6 @@ class VenvStore:
                         argv.extend(["--session-id", meta.pinned_session_id])
                     env_patch = {
                         "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
-                        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1",
                     }
                 else:
                     child_env["CLAUDE_CONFIG_DIR"] = str(venv_dir / "vendor_home" / "claude")
@@ -1976,7 +2016,6 @@ class VenvStore:
                     env_patch = {
                         "CLAUDE_CONFIG_DIR": child_env["CLAUDE_CONFIG_DIR"],
                         "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
-                        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1",
                     }
                 if headless_prompt is not None:
                     argv.extend(["-p", headless_prompt])
