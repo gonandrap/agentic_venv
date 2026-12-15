@@ -315,10 +315,10 @@ def _has_lsof_writer(path: Path) -> bool:
         return False
     try:
         proc = subprocess.run(
-            [lsof_bin, "-n", "-P", "-F", "pfan", str(path)],
+            [lsof_bin, "-w", "-n", "-P", "-F", "pfan", str(path)],
             capture_output=True,
             text=True,
-            timeout=2.0,
+            timeout=10.0,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -649,6 +649,7 @@ class AgyAdapter:
 
     def check_liveness(self, session_id: str, ledger_path: str | None = None) -> LivenessReport:
         del ledger_path
+        now = time.time()
         try:
             conv_id, app_data, summary_row = self._resolve_session_ref(session_id)
         except PortSessionError:
@@ -683,7 +684,6 @@ class AgyAdapter:
 
         brain_dir = app_data / "brain" / conv_id
         tasks_dir = brain_dir / ".system_generated" / "tasks"
-        now = time.time()
         if tasks_dir.is_dir():
             for tfile in sorted(tasks_dir.glob("task-*")):
                 try:

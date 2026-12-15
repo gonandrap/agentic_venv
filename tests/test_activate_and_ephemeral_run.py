@@ -633,11 +633,9 @@ def test_run_ephemeral_from_avenv_and_dir_leaves_zero_list_and_zero_workdir_chan
 
     def _claude_dir_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
         seen_dir_run["argv"] = list(argv)
-        add_idx = argv.index("--add-dir")
-        ov_dir = Path(argv[add_idx + 1])
-        seen_dir_run["overlay_rules"] = "\n".join(
-            p.read_text(encoding="utf-8") for p in ov_dir.rglob("*.md") if p.is_file()
-        )
+        assert "--add-dir" not in argv
+        sp_idx = argv.index("--append-system-prompt-file")
+        seen_dir_run["overlay_rules"] = Path(argv[sp_idx + 1]).read_text(encoding="utf-8")
         assert _tree_digest(clean_repo) == clean_pre_digest
         return 0
 
@@ -827,9 +825,10 @@ def test_bare_persisted_venv_precedence_over_same_named_cwd_dir_and_run_minors(
 
     def _local_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
         seen_local["argv"] = list(argv)
-        if "--add-dir" in argv:
-            ov = Path(argv[argv.index("--add-dir") + 1])
-            seen_local["overlay_md"] = "\n".join(p.read_text(encoding="utf-8") for p in ov.rglob("*.md") if p.is_file())
+        assert "--add-dir" not in argv
+        if "--append-system-prompt-file" in argv:
+            sp_f = Path(argv[argv.index("--append-system-prompt-file") + 1])
+            seen_local["overlay_md"] = sp_f.read_text(encoding="utf-8")
         else:
             seen_local["overlay_md"] = ""
         return 0
@@ -841,11 +840,10 @@ def test_bare_persisted_venv_precedence_over_same_named_cwd_dir_and_run_minors(
     seen_empty_scope: dict[str, Any] = {}
 
     def _empty_scope_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
-        if "--add-dir" in argv:
-            ov = Path(argv[argv.index("--add-dir") + 1])
-            seen_empty_scope["overlay_md"] = "\n".join(
-                p.read_text(encoding="utf-8") for p in ov.rglob("*.md") if p.is_file()
-            )
+        assert "--add-dir" not in argv
+        if "--append-system-prompt-file" in argv:
+            sp_f = Path(argv[argv.index("--append-system-prompt-file") + 1])
+            seen_empty_scope["overlay_md"] = sp_f.read_text(encoding="utf-8")
         else:
             seen_empty_scope["overlay_md"] = ""
         return 0

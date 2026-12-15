@@ -56,6 +56,20 @@ flowchart LR
 
 ## Installation & Quickstart
 
+### Zero-Trace Host Install (Recommended)
+
+Requires `git` plus `uv`, `pipx`, or **Python `>= 3.12`**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gonandrap/agentic_venv/main/install.sh | bash
+```
+
+Resolves the newest `agentic-venv-X.Y.Z` release tag, shallow-clones into a `0700` temporary directory deleted unconditionally on exit, and installs a non-editable wheel into `~/.local/bin/agentic-venv` (via `uv tool`, `pipx`, or `~/.local/share/agentic-venv/venv`) — leaving zero source files on disk and never touching `~/.agentic-venv` or host vendor configs.
+
+- **Self-Update & Auto-Check:** Interactive TTY invocations check for newer releases once per hour (24-hour snooze on decline; set `AGENTIC_VENV_NO_UPDATE_CHECK=1` to disable) and offer a one-keystroke upgrade on `stderr`, or run `agentic-venv update [--check] [--tag <ver>] [-y]` explicitly.
+
+### Local Development Checkout
+
 Requires **Python `>= 3.12`** and `git` (`pydantic>=2.0`, `tomlkit>=0.12`, `pyyaml>=6.0`).
 
 ```bash
@@ -169,9 +183,24 @@ agentic-venv unpromote av-4f2a --yes
 | `diff <a.avenv\|venvA> <b.avenv\|venvB>` | Semantic two-plane diff across rules, skills, agents, plugins, hooks, MCPs, permissions, memories, tasks, turns, and git patches. |
 | `promote` / `unpromote` | Statically graduate selected `--parts` to `--scope user` or `--target-dir <dir>` with fenced blocks and reversible undo journals. |
 | `list` / `inspect` / `destroy` / `doctor` | Enumerate/inspect persisted venvs & `.avenv` files, destroy venvs (`--keep-worktree`), and verify CLI/SQLite/host-global health. |
+| `update [--check] [--tag <ver>] [-y]` | Check for newer `agentic-venv-X.Y.Z` releases (`--check [--json]`) or run a zero-trace self-update via tag-pinned `install.sh` (`--force`, `--bin-dir`). |
 | `adopt` / `port` / `history` / `rollback` | Best-effort `adopt` of unwrapped native sessions (with explicit degradation warning), plus full backward-compatible `port` / `history` / `rollback`. |
 
 **Exit Codes:** `0` Success · `1` Internal/OS error · `2` Preflight / validation / unmapped / strict-isolation block (zero destructive mutations) · `3` Atomic auto-rollback.
+
+---
+
+## Releasing (`/shipit`)
+
+Releases are cut from already-merged `origin/main` via [`scripts/shipit.sh`](scripts/shipit.sh) (or the cross-vendor `/shipit` skill in `.agents/skills/shipit/` and `.claude/skills/shipit/`):
+
+```bash
+# Preview target version, branch, tag, and first-parent changelog without mutating anything
+scripts/shipit.sh --dry-run patch
+
+# Cut release/agentic-venv-X.Y.Z + annotated tag agentic-venv-X.Y.Z in a throwaway worktree (main is never modified)
+scripts/shipit.sh [patch|minor|major|X.Y.Z] [--base <40-char-sha>]
+```
 
 ---
 

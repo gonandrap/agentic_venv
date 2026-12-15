@@ -161,18 +161,42 @@ def _assert_inside_root(entry: Path, real_root: Path) -> Path:
     return resolved
 
 
+_SENSITIVE_SYMLINK_ROOT_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
+
+
+def _validate_source_root(src_dir: Path, real_root: Path, key_prefix: str, *, is_symlink: bool) -> None:
+    """Block raw credential/root dirs unconditionally while allowing standard symlinked skill/plugin folders."""
+    home_real = Path(canonical_path(Path.home()))
+    if real_root == Path("/") or real_root == home_real:
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Source directory '{src_dir}' points to unsafe root '{real_root}'.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+    for sens in _SENSITIVE_SYMLINK_ROOT_NAMES:
+        for sens_p in (home_real / sens, Path(canonical_path(home_real / sens))):
+            if real_root == sens_p or sens_p in real_root.parents:
+                raise AgenticVenvError(
+                    "ERR_ARCHIVE_UNSAFE_MEMBER",
+                    f"Source directory '{src_dir}' points inside sensitive directory '{sens_p}'.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+    if is_symlink and key_prefix.startswith("skills/") and not (real_root / "SKILL.md").is_file():
+        raise AgenticVenvError(
+            "ERR_ARCHIVE_UNSAFE_MEMBER",
+            f"Symlinked skill directory '{src_dir}' -> '{real_root}' does not contain SKILL.md.",
+            ExitCode.PREFLIGHT_BLOCKED,
+        )
+
+
 def _walk_folder_into_map(src_dir: Path, key_prefix: str, out: dict[str, bytes]) -> None:
     if not os.path.lexists(src_dir):
         return
-    if os.path.islink(src_dir):
-        raise AgenticVenvError(
-            "ERR_ARCHIVE_UNSAFE_MEMBER",
-            f"Source directory '{src_dir}' cannot itself be a symlink.",
-            ExitCode.PREFLIGHT_BLOCKED,
-        )
-    if not src_dir.is_dir():
+    if not src_dir.exists() or not src_dir.is_dir():
         return
     real_root = Path(canonical_path(src_dir))
+    _validate_source_root(src_dir, real_root, key_prefix, is_symlink=os.path.islink(src_dir))
+    visited_dirs: set[str] = {str(real_root)}
 
     def _recurse(cur_dir: Path, rel_prefix: str) -> None:
         for child in sorted(cur_dir.iterdir(), key=lambda p: p.name):
@@ -188,12 +212,22 @@ def _walk_folder_into_map(src_dir: Path, key_prefix: str, out: dict[str, bytes])
                         ExitCode.PREFLIGHT_BLOCKED,
                     )
                 if target.is_dir():
-                    _recurse(target, rel_child)
+                    if (target / "pyvenv.cfg").is_file():
+                        continue
+                    t_key = str(target)
+                    if t_key not in visited_dirs:
+                        visited_dirs.add(t_key)
+                        _recurse(target, rel_child)
                 elif target.is_file():
                     out[f"{key_prefix}/{rel_child}"] = target.read_bytes()
                 continue
             if child.is_dir():
-                _recurse(child, rel_child)
+                if (child / "pyvenv.cfg").is_file():
+                    continue
+                c_key = canonical_path(child)
+                if c_key not in visited_dirs:
+                    visited_dirs.add(c_key)
+                    _recurse(child, rel_child)
             elif child.is_file():
                 out[f"{key_prefix}/{rel_child}"] = child.read_bytes()
 
@@ -222,14 +256,21 @@ def _collect_hook_scripts(hooks: list[HookItem], wt_root: str, out: dict[str, by
                 continue
             candidates: list[Path] = []
             if os.path.isabs(expanded):
-                candidates.append(Path(expanded))
+                abs_p = Path(os.path.abspath(expanded))
+                if abs_p == real_wt or real_wt in abs_p.parents:
+                    candidates.append(abs_p)
             elif "/" in expanded or expanded.endswith((".sh", ".py", ".js", ".ts", ".mjs")):
                 for bd in base_dirs:
-                    candidates.append(bd / expanded)
+                    cand_rel = Path(os.path.abspath(os.fspath(bd / expanded)))
+                    if cand_rel == real_wt or real_wt in cand_rel.parents:
+                        candidates.append(bd / expanded)
             for cand in candidates:
                 if not os.path.lexists(cand):
                     continue
-                resolved = _assert_inside_root(cand, real_wt)
+                resolved = Path(canonical_path(cand))
+                if resolved != real_wt and real_wt not in resolved.parents:
+                    # External host script/symlink target: do not embed outside files into archive, and do not crash.
+                    continue
                 if resolved.is_file():
                     rel_in_wt = resolved.relative_to(real_wt).as_posix()
                     if PurePosixPath(rel_in_wt).name not in _FORBIDDEN_OAUTH_BASENAMES:

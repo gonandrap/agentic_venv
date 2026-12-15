@@ -517,6 +517,7 @@ class CodexAdapter:
         bg_signals: list[str] = []
         lock_signals: list[str] = []
         my_pid = os.getpid()
+        check_start = time.time()
 
         try:
             ps_proc = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, timeout=3, check=False)
@@ -538,10 +539,10 @@ class CodexAdapter:
         if rollout_real:
             try:
                 lsof_proc = subprocess.run(
-                    ["lsof", "-n", "-P", "-F", "pfan", "--", rollout_real],
+                    ["lsof", "-w", "-n", "-P", "-F", "pfan", "--", rollout_real],
                     capture_output=True,
                     text=True,
-                    timeout=3,
+                    timeout=10,
                     check=False,
                 )
                 cur_pid = 0
@@ -566,7 +567,7 @@ class CodexAdapter:
         if edge_rows:
             bg_signals.append(f"thread_spawn_edges:{edge_rows[0]['child_thread_id']}")
 
-        now_ms = int(time.time() * 1000)
+        now_ms = int(check_start * 1000)
         t_rows = _ro_query(
             codex_home / "state_5.sqlite",
             "SELECT COALESCE(updated_at_ms, updated_at * 1000) AS eff_ms FROM threads WHERE id = ?",
@@ -577,7 +578,7 @@ class CodexAdapter:
 
         if rollout_p and rollout_p.is_file():
             try:
-                if rollout_p.stat().st_mtime > time.time() - 3.0:
+                if rollout_p.stat().st_mtime > check_start - 3.0:
                     lock_signals.append("rollout:recent_mtime")
             except OSError:
                 pass
@@ -1859,10 +1860,10 @@ class CodexAdapter:
         if db_targets:
             try:
                 lsof_proc = subprocess.run(
-                    ["lsof", "-n", "-P", "-F", "pfa", "--", *db_targets],
+                    ["lsof", "-w", "-n", "-P", "-F", "pfa", "--", *db_targets],
                     capture_output=True,
                     text=True,
-                    timeout=3,
+                    timeout=10,
                     check=False,
                 )
                 cur_pid = 0
