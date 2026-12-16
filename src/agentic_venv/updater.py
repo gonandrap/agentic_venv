@@ -33,7 +33,7 @@ CHECK_TTL_SECONDS = 3600
 DECLINE_SNOOZE_SECONDS = 86400
 
 _SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
-_SKIP_AUTO_UPDATE_SUBCOMMANDS = frozenset({"_shim-exec", "update"})
+_SKIP_AUTO_UPDATE_SUBCOMMANDS = frozenset({"_shim-exec", "update", "deactivate"})
 _SKIP_AUTO_UPDATE_FLAGS = frozenset({"--json", "-h", "--help", "--version"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
 
