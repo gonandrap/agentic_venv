@@ -68,6 +68,7 @@ _SUBCOMMANDS = frozenset(
     {
         "create",
         "activate",
+        "deactivate",
         "run",
         "_shim-exec",
         "list",
@@ -143,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--no-cd", dest="no_cd", action="store_true")
     p_act.add_argument("--allow-nested", dest="allow_nested", action="store_true")
     p_act.add_argument("--json", dest="json_output", action="store_true")
+
+    # 2b. `deactivate`
+    p_deact = subparsers.add_parser("deactivate", help="Exit the currently active Conda-style agentic-venv subshell.")
+    p_deact.add_argument("--json", dest="json_output", action="store_true")
 
     # 3. `run` (uvx-style ephemeral execution)
     p_run = subparsers.add_parser("run", help="Run a one-shot ephemeral virtual environment in /tmp (zero persistence, zero disk change).")
@@ -1283,6 +1288,21 @@ def main(argv: list[str] | None = None) -> int:
                 strict_isolation=bool(ns.strict_isolation),
                 no_cd=bool(ns.no_cd),
                 allow_nested=bool(ns.allow_nested),
+            )
+
+        if sub == "deactivate":
+            active_venv = os.environ.get("AGENTIC_VENV", "").strip()
+            if not active_venv:
+                raise AgenticVenvError(
+                    "ERR_NO_ACTIVE_VENV",
+                    "No active agentic-venv environment. Activate one first with 'agentic-venv activate <name>'.",
+                    ExitCode.PREFLIGHT_BLOCKED,
+                )
+            raise AgenticVenvError(
+                "ERR_DEACTIVATE_SUBSHELL",
+                f"Cannot exit parent shell '{active_venv}' from a child process. "
+                "Run 'deactivate' (or 'exit') in this shell; newly activated zsh/bash shells support 'agentic-venv deactivate' directly.",
+                ExitCode.PREFLIGHT_BLOCKED,
             )
 
         if sub == "run":

@@ -88,7 +88,7 @@ agentic-venv activate cl-feat
 # Inside (cl-feat) $: run git, pytest, and `claude` naturally — turns/memories/skills sync after every invocation!
 #   (cl-feat) $ claude
 #   (cl-feat) $ claude -p "Run pytest and summarize failures"
-#   (cl-feat) $ deactivate
+#   (cl-feat) $ agentic-venv deactivate   # or bare `deactivate`
 
 # Or run a single command inside the activated subshell for scripts/CI
 agentic-venv activate cl-feat -c 'claude -p "Verify edge cases"'

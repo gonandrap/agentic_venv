@@ -168,12 +168,15 @@ def _render_posix_activation_snippet(
     include_prompt: bool,
     prompt_var: Literal["PROMPT", "PS1"] = "PS1",
     default_prompt: str = "\\$ ",
+    allow_hyphen_func: bool = False,
+    python_exe: str | None = None,
 ) -> str:
     """Render POSIX-compatible shell snippet that prepends `shim_dir` to `PATH` and defines `deactivate`."""
     q_shim = shlex.quote(str(shim_dir))
     q_name = shlex.quote(venv_name)
     q_dir = shlex.quote(str(venv_dir))
     q_prefix = shlex.quote(f"({venv_name}) ")
+    q_py = shlex.quote(python_exe or sys.executable)
 
     lines = [
         f"_av_shim_dir={q_shim}",
@@ -200,6 +203,30 @@ def _render_posix_activation_snippet(
         f"export AGENTIC_VENV_DIR={q_dir}",
         "deactivate() { exit 0; }",
     ]
+    if allow_hyphen_func:
+        lines.extend(
+            [
+                "unalias agentic-venv >/dev/null 2>&1 || true",
+                "agentic-venv() {",
+                '  if [ "${1:-}" = "deactivate" ] && [ "$#" -eq 1 ]; then',
+                "    exit 0",
+                "  fi",
+                '  _av_ext=""',
+                '  if [ -n "${ZSH_VERSION:-}" ]; then',
+                '    _av_ext="$(whence -p agentic-venv 2>/dev/null || true)"',
+                '  elif [ -n "${BASH_VERSION:-}" ]; then',
+                '    _av_ext="$(type -P agentic-venv 2>/dev/null || true)"',
+                "  fi",
+                '  if [ -n "$_av_ext" ]; then',
+                "    unset _av_ext",
+                '    command agentic-venv "$@"',
+                "  else",
+                "    unset _av_ext",
+                f'    {q_py} -m agentic_venv "$@"',
+                "  fi",
+                "}",
+            ]
+        )
     if include_prompt:
         lines.extend(
             [
@@ -251,7 +278,7 @@ def activate_venv(
     if active_outer and not allow_nested:
         raise AgenticVenvError(
             "ERR_NESTED_ACTIVATION",
-            f"Already inside active virtual environment '{active_outer}'. Run 'deactivate' first or pass --allow-nested.",
+            f"Already inside active virtual environment '{active_outer}'. Run 'agentic-venv deactivate' (or 'deactivate') first or pass --allow-nested.",
             ExitCode.PREFLIGHT_BLOCKED,
         )
 
@@ -328,6 +355,7 @@ def activate_venv(
                     venv_name=meta.name,
                     venv_dir=venv_dir,
                     include_prompt=False,
+                    allow_hyphen_func=True,
                 )
             )
             zshrc_body = (
@@ -353,6 +381,7 @@ def activate_venv(
                     include_prompt=True,
                     prompt_var="PROMPT",
                     default_prompt="%# ",
+                    allow_hyphen_func=True,
                 )
             )
             atomic_write_0600(zshenv_path, zshenv_body)
@@ -386,6 +415,7 @@ def activate_venv(
                     include_prompt=True,
                     prompt_var="PS1",
                     default_prompt="\\$ ",
+                    allow_hyphen_func=True,
                 )
             )
             atomic_write_0600(bashrc_path, bashrc_body)

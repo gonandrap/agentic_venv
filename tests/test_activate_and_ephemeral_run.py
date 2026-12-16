@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -916,3 +917,67 @@ def test_bare_persisted_venv_precedence_over_same_named_cwd_dir_and_run_minors(
     local_h = EnvironmentBundle.model_validate_json((Path(local_meta["venv_dir"]) / "ir" / "harness_ir.json").read_text())
     assert [r.logical_name for r in local_h.rules] == ["api/CLAUDE.md"]
     assert "# Local ./api Directory Rule" in local_h.rules[0].body_markdown
+
+
+def test_conda_style_agentic_venv_deactivate_and_cli_subcommand(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `agentic-venv deactivate` exits zsh/bash subshells cleanly and never falls through to session port."""
+    av_home = tmp_path / "av_home"
+    user_home = tmp_path / "user_home"
+    user_home.mkdir(parents=True)
+    # Seed user rc files with a conflicting alias to prove `agentic-venv()` unaliases cleanly
+    (user_home / ".zshrc").write_text("alias agentic-venv='/nonexistent/broken-alias'\n", encoding="utf-8")
+    (user_home / ".bashrc").write_text("alias agentic-venv='/nonexistent/broken-alias'\n", encoding="utf-8")
+
+    monkeypatch.setenv("AGENTIC_VENV_HOME", str(av_home))
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.delenv("ZDOTDIR", raising=False)
+    monkeypatch.delenv("AGENTIC_VENV", raising=False)
+    monkeypatch.delenv("AGENTIC_VENV_DIR", raising=False)
+    monkeypatch.delenv("AGENTIC_VENV_NO_USER_RC", raising=False)
+
+    ws_repo = _init_git_repo(tmp_path / "ws_deact")
+    store = VenvStore(home=av_home)
+    store.create_venv("test-cl", vendor="claude", workdir=str(ws_repo))
+
+    # 1. Outside any active venv: `agentic-venv deactivate` must NOT enter legacy session-porting wizard!
+    rc_inactive = main(["deactivate"])
+    err_inactive = capsys.readouterr().err
+    assert rc_inactive == 2
+    assert "ERR_NO_ACTIVE_VENV" in err_inactive
+    assert "ERR_SESSION_NOT_FOUND" not in err_inactive
+
+    rc_inactive_json = main(["deactivate", "--json"])
+    payload_inactive = json.loads(capsys.readouterr().out)
+    assert rc_inactive_json == 2
+    assert payload_inactive["error_code"] == "ERR_NO_ACTIVE_VENV"
+
+    # 2. Direct binary invocation while AGENTIC_VENV is set (e.g. /bin/sh or pre-upgrade shell): clear guidance, no wizard
+    with monkeypatch.context() as mp_active:
+        mp_active.setenv("AGENTIC_VENV", "test-cl")
+        rc_direct = main(["deactivate"])
+        err_direct = capsys.readouterr().err
+        assert rc_direct == 2
+        assert "ERR_DEACTIVATE_SUBSHELL" in err_direct
+        assert "deactivate" in err_direct
+
+    # 3. Inside zsh and bash activated subshells: `agentic-venv deactivate` exits 0 immediately and delegates other commands!
+    for sh_name in ("zsh", "bash"):
+        sh_bin = shutil.which(sh_name)
+        if not sh_bin:
+            continue
+        marker = tmp_path / f"after_{sh_name}.txt"
+        ver_out = tmp_path / f"ver_{sh_name}.txt"
+        rc_sh = activate_venv(
+            store=store,
+            name="test-cl",
+            shell=sh_bin,
+            command=f"agentic-venv --version > {shlex.quote(str(ver_out))}; agentic-venv deactivate; echo LEAK > {shlex.quote(str(marker))}",
+        )
+        assert rc_sh == 0
+        assert not marker.exists(), f"{sh_name} did not exit on `agentic-venv deactivate`"
+        assert ver_out.read_text(encoding="utf-8").strip().startswith("agentic-venv ")
+
