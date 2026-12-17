@@ -149,6 +149,7 @@ def shim_exec_vendor(
         )
 
     strict_flag = os.environ.get("AGENTIC_VENV_STRICT_ISOLATION", "").strip() == "1"
+    caller_cwd = canonical_path(os.getcwd())
     with _temp_environ({"PATH": cleaned_path}):
         return eff_store.run_venv(
             real_venv,
@@ -157,6 +158,7 @@ def shim_exec_vendor(
             runner_fn=runner_fn,
             resolved_executable=real_bin,
             env_overrides={"PATH": cleaned_path},
+            cwd_override=caller_cwd,
         )
 
 

@@ -934,6 +934,7 @@ def test_conda_style_agentic_venv_deactivate_and_cli_subcommand(
 
     monkeypatch.setenv("AGENTIC_VENV_HOME", str(av_home))
     monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}/usr/bin:/bin")
     monkeypatch.delenv("ZDOTDIR", raising=False)
     monkeypatch.delenv("AGENTIC_VENV", raising=False)
     monkeypatch.delenv("AGENTIC_VENV_DIR", raising=False)
@@ -980,4 +981,122 @@ def test_conda_style_agentic_venv_deactivate_and_cli_subcommand(
         assert rc_sh == 0
         assert not marker.exists(), f"{sh_name} did not exit on `agentic-venv deactivate`"
         assert ver_out.read_text(encoding="utf-8").strip().startswith("agentic-venv ")
+
+
+def test_create_from_dir_and_shim_exec_stay_in_caller_cwd(
+    hermetic_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`create --from-dir` must keep caller cwd as workdir, and `shim_exec_vendor` must execute in caller's `os.getcwd()`."""
+    del hermetic_env
+    template_dir = _init_git_repo(tmp_path / "improveBridgeUI")
+    (template_dir / "CLAUDE.md").write_text("# Improve Bridge UI Template Rules\n", encoding="utf-8")
+    (template_dir / "AGENTS.md").write_text("# Improve Bridge UI Codex Rules\n", encoding="utf-8")
+
+    caller_dir = _init_git_repo(tmp_path / "caller_project")
+    other_dir = _init_git_repo(tmp_path / "other_project")
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    for v_name in ("claude", "codex", "agy"):
+        b = fake_bin / v_name
+        b.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        b.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    store = VenvStore(home=tmp_path / "av_home")
+
+    # 1. `create_venv(..., from_dir=template_dir)` without `workdir` must default workdir to `os.getcwd()`, NOT `from_dir`!
+    monkeypatch.chdir(caller_dir)
+    _, created_meta = store.create_venv("from-dir-default-cwd", vendor="claude", from_dir=str(template_dir))
+    assert canonical_path(created_meta.workdir_realpath) == canonical_path(caller_dir)
+    h_created = EnvironmentBundle.model_validate_json(
+        (store.envs_dir / "from-dir-default-cwd" / "ir" / "harness_ir.json").read_text(encoding="utf-8")
+    )
+    assert any("Improve Bridge UI Template Rules" in r.body_markdown for r in h_created.rules)
+
+    # 2. Existing venv bound to `template_dir` (like pre-existing `ase-env`) MUST still run `claude` in `other_dir` when invoked from `other_dir`!
+    ase_dir, ase_meta = store.create_venv("ase-env", vendor="claude", workdir=str(template_dir), from_dir=str(template_dir))
+    assert canonical_path(ase_meta.workdir_realpath) == canonical_path(template_dir)
+    # Seed a prior Claude ledger under `template_dir`'s slug to prove running from `other_dir` does NOT resume `template_dir`'s ledger!
+    from agentic_venv.adapters.claude import encode_claude_project_slug
+
+    tpl_slug = ase_dir / "vendor_home" / "claude" / "projects" / encode_claude_project_slug(canonical_path(template_dir))
+    tpl_slug.mkdir(parents=True, exist_ok=True)
+    prior_sid = ase_meta.pinned_session_id or "11111111-2222-4333-8444-555555555555"
+    ase_meta.pinned_session_id = prior_sid
+    store._save_meta(ase_dir, ase_meta)
+    (tpl_slug / f"{prior_sid}.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": prior_sid, "cwd": canonical_path(template_dir), "message": {"role": "user", "content": "hi"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(other_dir)
+    seen_cl: dict[str, Any] = {}
+
+    def _cl_runner(argv: list[str], cwd: str, env: dict[str, str]) -> int:
+        seen_cl["argv"] = list(argv)
+        seen_cl["cwd"] = cwd
+        seen_cl["env"] = dict(env)
+        return 0
+
+    rc_cl = shim_exec_vendor(ase_dir, "claude", [], store=store, runner_fn=_cl_runner)
+    assert rc_cl == 0
+    assert canonical_path(seen_cl["cwd"]) == canonical_path(other_dir)
+    assert "--resume" not in seen_cl["argv"], f"Must not resume template_dir ledger from other_dir: {seen_cl['argv']}"
+    assert "--session-id" in seen_cl["argv"]
+    assert seen_cl["argv"][seen_cl["argv"].index("--session-id") + 1] != prior_sid
+    iso_cl_json = json.loads((ase_dir / "vendor_home" / "claude" / ".claude.json").read_text(encoding="utf-8"))
+    assert iso_cl_json["projects"][canonical_path(other_dir)]["hasTrustDialogAccepted"] is True
+
+    # If a ledger already exists under `other_dir`'s slug, re-running `claude` in `other_dir` resumes THAT ledger!
+    other_slug = ase_dir / "vendor_home" / "claude" / "projects" / encode_claude_project_slug(canonical_path(other_dir))
+    other_slug.mkdir(parents=True, exist_ok=True)
+    other_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    (other_slug / f"{other_sid}.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": other_sid, "cwd": canonical_path(other_dir), "message": {"role": "user", "content": "other"}}) + "\n",
+        encoding="utf-8",
+    )
+    seen_cl_res: dict[str, Any] = {}
+    rc_cl_res = shim_exec_vendor(
+        ase_dir,
+        "claude",
+        [],
+        store=store,
+        runner_fn=lambda argv, cwd, env: (seen_cl_res.update({"argv": list(argv), "cwd": cwd}), 0)[1],
+    )
+    assert rc_cl_res == 0
+    assert canonical_path(seen_cl_res["cwd"]) == canonical_path(other_dir)
+    assert "--resume" in seen_cl_res["argv"]
+    assert other_sid in seen_cl_res["argv"][seen_cl_res["argv"].index("--resume") + 1]
+
+    # 3. Codex shim also stays in `other_dir` (`-C <other_dir>` + `cwd == <other_dir>` + trust in config.toml)!
+    cx_dir, _ = store.create_venv("ase-codex", vendor="codex", workdir=str(template_dir), from_dir=str(template_dir))
+    seen_cx: dict[str, Any] = {}
+    rc_cx = shim_exec_vendor(
+        cx_dir,
+        "codex",
+        [],
+        store=store,
+        runner_fn=lambda argv, cwd, env: (seen_cx.update({"argv": list(argv), "cwd": cwd}), 0)[1],
+    )
+    assert rc_cx == 0
+    assert canonical_path(seen_cx["cwd"]) == canonical_path(other_dir)
+    c_idx = seen_cx["argv"].index("-C")
+    assert canonical_path(seen_cx["argv"][c_idx + 1]) == canonical_path(other_dir)
+    assert canonical_path(other_dir) in (cx_dir / "vendor_home" / "codex" / "config.toml").read_text(encoding="utf-8")
+
+    # 4. AGY shim also stays in `other_dir` (`cwd == <other_dir>`)!
+    ag_dir, _ = store.create_venv("ase-agy", vendor="agy", workdir=str(template_dir), from_dir=str(template_dir))
+    seen_ag: dict[str, Any] = {}
+    rc_ag = shim_exec_vendor(
+        ag_dir,
+        "agy",
+        [],
+        store=store,
+        runner_fn=lambda argv, cwd, env: (seen_ag.update({"argv": list(argv), "cwd": cwd}), 0)[1],
+    )
+    assert rc_ag == 0
+    assert canonical_path(seen_ag["cwd"]) == canonical_path(other_dir)
+
 

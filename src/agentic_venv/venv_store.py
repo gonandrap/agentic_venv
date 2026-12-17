@@ -1451,7 +1451,7 @@ class VenvStore:
             eff_scope = scope if scope is not None else "both"
             runtime_scope = eff_scope
 
-        raw_wd = workdir or from_dir or os.getcwd()
+        raw_wd = workdir or os.getcwd()
         Path(raw_wd).mkdir(parents=True, exist_ok=True)
         src_wd_real = canonical_path(raw_wd)
 
@@ -1885,6 +1885,78 @@ class VenvStore:
         sess_dir = venv_dir / "vendor_home" / "codex" / "sessions"
         return sess_dir.is_dir() and any(sess_dir.rglob(f"*{session_id}*.jsonl"))
 
+    @staticmethod
+    def _codex_rollout_matches_cwd(venv_dir: Path, session_id: str | None, exec_cwd: str) -> bool:
+        if not session_id:
+            return False
+        sess_dir = venv_dir / "vendor_home" / "codex" / "sessions"
+        if not sess_dir.is_dir():
+            return False
+        for rf in sorted(sess_dir.rglob(f"*{session_id}*.jsonl")):
+            try:
+                for line in rf.read_text(encoding="utf-8", errors="replace").splitlines()[:10]:
+                    rec = json.loads(line)
+                    if isinstance(rec, dict) and rec.get("type") == "session_meta":
+                        payload = rec.get("payload")
+                        if isinstance(payload, dict) and isinstance(payload.get("cwd"), str):
+                            return canonical_path(payload["cwd"]) == exec_cwd
+            except (OSError, json.JSONDecodeError):
+                continue
+        return False
+
+    @staticmethod
+    def _ensure_codex_project_trusted(venv_dir: Path, exec_cwd: str) -> None:
+        cfg_p = venv_dir / "vendor_home" / "codex" / "config.toml"
+        if not cfg_p.is_file():
+            return
+        try:
+            doc = tomlkit.parse(cfg_p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        projs = doc.get("projects")
+        if not isinstance(projs, dict):
+            projs = tomlkit.table()
+            doc["projects"] = projs
+        existing = projs.get(exec_cwd)
+        if isinstance(existing, dict) and existing.get("trust_level") == "trusted":
+            return
+        ptbl = tomlkit.table()
+        ptbl["trust_level"] = "trusted"
+        projs[exec_cwd] = ptbl
+        atomic_write_0600(cfg_p, tomlkit.dumps(doc))
+
+    @staticmethod
+    def _resolve_claude_session_for_cwd(
+        venv_dir: Path,
+        pinned_session_id: str,
+        exec_cwd: str,
+        is_primary_wd: bool,
+    ) -> tuple[Path | None, str]:
+        """Return `(resume_ledger_path, session_id)` scoped to `exec_cwd` so Claude never switches directories."""
+        cl_home = venv_dir / "vendor_home" / "claude"
+        slug_dir = cl_home / "projects" / encode_claude_project_slug(exec_cwd)
+        exact_in_slug = slug_dir / f"{pinned_session_id}.jsonl"
+        if exact_in_slug.is_file():
+            return exact_in_slug, pinned_session_id
+
+        if is_primary_wd:
+            primary_lp = VenvStore._find_claude_ledger_path(venv_dir, pinned_session_id)
+            return primary_lp, pinned_session_id
+
+        if slug_dir.is_dir():
+            slug_ledgers = sorted(
+                (p for p in slug_dir.glob("*.jsonl") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if slug_ledgers:
+                return slug_ledgers[0], slug_ledgers[0].stem
+
+        if VenvStore._find_claude_ledger_path(venv_dir, pinned_session_id) is None:
+            return None, pinned_session_id
+
+        return None, generate_uuid4()
+
     def run_venv(
         self,
         name_or_prefix: str | Path,
@@ -1894,8 +1966,11 @@ class VenvStore:
         runner_fn: Callable[..., int] | None = None,
         resolved_executable: str | None = None,
         env_overrides: dict[str, str] | None = None,
+        cwd_override: str | None = None,
     ) -> int:
         venv_dir, meta = self.load_venv(name_or_prefix)
+        exec_cwd = canonical_path(cwd_override) if cwd_override else meta.workdir_realpath
+        is_primary_wd = exec_cwd == meta.workdir_realpath
         host_claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or (Path.home() / ".claude"))
         host_codex_dir = Path(os.environ.get("CODEX_HOME", "").strip() or (Path.home() / ".codex"))
 
@@ -1910,13 +1985,13 @@ class VenvStore:
                 ExitCode.PREFLIGHT_BLOCKED,
             )
 
-        _bridge_auth(meta.vendor, venv_dir, meta.workdir_realpath, host_claude_dir, host_codex_dir)
+        _bridge_auth(meta.vendor, venv_dir, exec_cwd, host_claude_dir, host_codex_dir)
 
         pre_agy_ids: set[str] = set()
         if meta.vendor == "agy":
             try:
                 pre_agy_ids = {
-                    s.session_id for s in AgyAdapter().discover_sessions(meta.workdir_realpath, include_all=True)
+                    s.session_id for s in AgyAdapter().discover_sessions(exec_cwd, include_all=True)
                 }
             except AgenticVenvError:
                 pre_agy_ids = set()
@@ -1942,8 +2017,9 @@ class VenvStore:
             and not (host_claude_dir / ".credentials.json").is_file()
             and not (Path.home() / ".claude" / ".credentials.json").is_file()
         )
-        host_cl_slug_dir = host_claude_dir / "projects" / encode_claude_project_slug(meta.workdir_realpath)
+        host_cl_slug_dir = host_claude_dir / "projects" / encode_claude_project_slug(exec_cwd)
         pre_host_cl_slug_existed = host_cl_slug_dir.exists()
+        active_cl_sid: str | None = meta.pinned_session_id if meta.vendor == "claude" else None
 
         try:
             child_env = os.environ.copy()
@@ -1988,18 +2064,26 @@ class VenvStore:
                 child_env["CLAUDE_CODE_TMPDIR"] = str(ensure_dir_0700(venv_dir / "vendor_home" / "claude_tmp"))
                 argv = [exe]
                 assert meta.pinned_session_id is not None
-                ledger_p = self._find_claude_ledger_path(venv_dir, meta.pinned_session_id)
+                user_supplied_cl_sess = any(
+                    tok in ("-r", "--resume", "-c", "--continue", "--session-id")
+                    or tok.startswith(("--resume=", "--session-id="))
+                    for tok in extra
+                )
+                ledger_p, active_cl_sid = self._resolve_claude_session_for_cwd(
+                    venv_dir, meta.pinned_session_id, exec_cwd, is_primary_wd
+                )
                 if use_macos_keychain_bridge:
                     src_Csv = "local" if scope_mode in ("empty", "user") else "project,local"
                     argv.extend(["--setting-sources", src_Csv, "--strict-mcp-config"])
-                    ws_mcp = Path(meta.workdir_realpath) / ".mcp.json"
+                    ws_mcp = Path(exec_cwd) / ".mcp.json"
                     if scope_mode in ("project", "both") and ws_mcp.is_file() and "--mcp-config" not in cli_flags:
                         argv.extend(["--mcp-config", str(ws_mcp)])
                     argv.extend(cli_flags)
-                    if ledger_p is not None:
-                        argv.extend(["--resume", str(ledger_p)])
-                    else:
-                        argv.extend(["--session-id", meta.pinned_session_id])
+                    if not user_supplied_cl_sess:
+                        if ledger_p is not None:
+                            argv.extend(["--resume", str(ledger_p)])
+                        else:
+                            argv.extend(["--session-id", active_cl_sid])
                     env_patch = {
                         "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
                     }
@@ -2008,11 +2092,16 @@ class VenvStore:
                     if scope_mode in ("empty", "user"):
                         argv.extend(["--setting-sources", "user,local"])
                     argv.extend(cli_flags)
-                    if ledger_p is not None:
-                        res_arg = str(st_meta.get("claude_resume_arg") or meta.pinned_session_id)
-                        argv.extend(["--resume", res_arg])
-                    else:
-                        argv.extend(["--session-id", meta.pinned_session_id])
+                    if not user_supplied_cl_sess:
+                        if ledger_p is not None:
+                            res_arg = (
+                                str(st_meta.get("claude_resume_arg") or active_cl_sid)
+                                if (is_primary_wd and active_cl_sid == meta.pinned_session_id)
+                                else active_cl_sid
+                            )
+                            argv.extend(["--resume", res_arg])
+                        else:
+                            argv.extend(["--session-id", active_cl_sid])
                     env_patch = {
                         "CLAUDE_CONFIG_DIR": child_env["CLAUDE_CONFIG_DIR"],
                         "CLAUDE_CODE_TMPDIR": child_env["CLAUDE_CODE_TMPDIR"],
@@ -2023,7 +2112,11 @@ class VenvStore:
 
             elif meta.vendor == "codex":
                 child_env["CODEX_HOME"] = str(venv_dir / "vendor_home" / "codex")
-                has_rollout = self._has_codex_rollout(venv_dir, meta.pinned_session_id)
+                if not is_primary_wd:
+                    self._ensure_codex_project_trusted(venv_dir, exec_cwd)
+                has_rollout = self._has_codex_rollout(venv_dir, meta.pinned_session_id) and (
+                    is_primary_wd or self._codex_rollout_matches_cwd(venv_dir, meta.pinned_session_id, exec_cwd)
+                )
                 is_exec = headless_prompt is not None or ("exec" in extra)
                 if is_exec:
                     exec_flags: list[str] = []
@@ -2040,9 +2133,9 @@ class VenvStore:
                         else:
                             exec_flags.append(tok_cf)
                             idx_cf += 1
-                    argv = [exe, "exec", "-C", meta.workdir_realpath, *exec_flags, "--trust"]
+                    argv = [exe, "exec", "-C", exec_cwd, *exec_flags, "--trust"]
                     if headless_prompt is not None:
-                        if has_rollout and meta.pinned_session_id:
+                        if has_rollout and meta.pinned_session_id and "resume" not in extra:
                             argv.extend(["resume", meta.pinned_session_id])
                         argv.append(headless_prompt)
                         argv.extend(extra)
@@ -2053,18 +2146,19 @@ class VenvStore:
                             argv.extend(["resume", meta.pinned_session_id])
                         argv.extend(rem_extra)
                 else:
-                    argv = [exe, "--no-daemon", "-C", meta.workdir_realpath, *cli_flags]
-                    if has_rollout and meta.pinned_session_id:
+                    argv = [exe, "--no-daemon", "-C", exec_cwd, *cli_flags]
+                    if has_rollout and meta.pinned_session_id and "resume" not in extra:
                         argv.extend(["resume", meta.pinned_session_id])
                     argv.extend(extra)
                 env_patch = {"CODEX_HOME": child_env["CODEX_HOME"]}
 
             else:  # meta.vendor == "agy"
                 cap_in_ov = venv_dir / "workspace_staging" / "overlay" / ".agentic_venv" / "capsule.md"
-                need_cap = (not meta.pinned_session_id) and cap_in_ov.is_file()
+                need_cap = is_primary_wd and (not meta.pinned_session_id) and cap_in_ov.is_file()
                 cap_prefix = f"Read {cap_in_ov} to restore prior session context, then answer:\n\n"
                 argv = [exe, *cli_flags]
-                if meta.pinned_session_id:
+                user_supplied_agy_resume = any(tok == "--resume" or tok.startswith("--resume=") for tok in extra)
+                if is_primary_wd and meta.pinned_session_id and not user_supplied_agy_resume:
                     argv.extend(["--resume", meta.pinned_session_id])
                 if headless_prompt is not None:
                     eff_prompt = f"{cap_prefix}{headless_prompt}" if need_cap else headless_prompt
@@ -2090,12 +2184,12 @@ class VenvStore:
                 env_patch.update(env_overrides)
 
             with _temp_environ(env_patch):
-                return _invoke_runner(runner_fn, argv, meta.workdir_realpath, child_env)
+                return _invoke_runner(runner_fn, argv, exec_cwd, child_env)
         finally:
             _, cur_meta = self.load_venv(venv_dir)
             if cur_meta.vendor == "agy" and cur_meta.pinned_session_id is None:
                 try:
-                    post_summaries = AgyAdapter().discover_sessions(cur_meta.workdir_realpath)
+                    post_summaries = AgyAdapter().discover_sessions(exec_cwd)
                     for summ in post_summaries:
                         if summ.session_id not in pre_agy_ids:
                             cur_meta.pinned_session_id = summ.session_id
@@ -2106,35 +2200,35 @@ class VenvStore:
             elif cur_meta.vendor == "codex" and not self._has_codex_rollout(venv_dir, cur_meta.pinned_session_id):
                 with _isolated_vendor_env(venv_dir):
                     found_cx = CodexAdapter().discover_sessions(
-                        cur_meta.workdir_realpath, include_all=True, include_exec=True
+                        exec_cwd, include_all=True, include_exec=True
                     )
                 if found_cx:
                     cur_meta.pinned_session_id = found_cx[0].session_id
                     self._save_meta(venv_dir, cur_meta)
             elif cur_meta.vendor == "claude":
-                if use_macos_keychain_bridge and cur_meta.pinned_session_id:
-                    sid_c = cur_meta.pinned_session_id
-                    host_jf = host_cl_slug_dir / f"{sid_c}.jsonl"
+                sid_to_bridge = active_cl_sid or cur_meta.pinned_session_id
+                if use_macos_keychain_bridge and sid_to_bridge:
+                    host_jf = host_cl_slug_dir / f"{sid_to_bridge}.jsonl"
                     if host_jf.is_file():
                         dst_slug = ensure_dir_0700(
                             venv_dir / "vendor_home" / "claude" / "projects" / host_cl_slug_dir.name
                         )
-                        shutil.move(str(host_jf), str(dst_slug / f"{sid_c}.jsonl"))
-                        host_aux = host_cl_slug_dir / sid_c
+                        shutil.move(str(host_jf), str(dst_slug / f"{sid_to_bridge}.jsonl"))
+                        host_aux = host_cl_slug_dir / sid_to_bridge
                         if host_aux.is_dir():
-                            shutil.move(str(host_aux), str(dst_slug / sid_c))
+                            shutil.move(str(host_aux), str(dst_slug / sid_to_bridge))
                         if not pre_host_cl_slug_existed:
                             shutil.rmtree(host_cl_slug_dir, ignore_errors=True)
                 if not self._has_claude_projects_ledger(venv_dir, cur_meta.pinned_session_id):
                     with _isolated_vendor_env(venv_dir):
-                        found_cl = ClaudeAdapter().discover_sessions(cur_meta.workdir_realpath, include_all=True)
+                        found_cl = ClaudeAdapter().discover_sessions(exec_cwd, include_all=True)
                     if found_cl:
                         cur_meta.pinned_session_id = found_cl[0].session_id
                         self._save_meta(venv_dir, cur_meta)
                         cur_st_meta = self._read_staging_meta(venv_dir)
                         cur_st_meta["claude_resume_arg"] = found_cl[0].session_id
                         self._write_staging_meta(venv_dir, cur_st_meta)
-                elif cur_meta.pinned_session_id:
+                elif is_primary_wd and cur_meta.pinned_session_id:
                     cur_st_meta = self._read_staging_meta(venv_dir)
                     if cur_st_meta.get("claude_resume_arg") != cur_meta.pinned_session_id:
                         cur_st_meta["claude_resume_arg"] = cur_meta.pinned_session_id
